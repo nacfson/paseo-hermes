@@ -1622,6 +1622,45 @@ describe("PaseoRelayBridge", () => {
     expect(coordinator.getSnapshot().needsYou).toEqual([]);
     expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(1);
   });
+
+  it("ignores background agents on agent.permission.after without sending sync messages", async () => {
+    const notifyBotCanonicalChat = vi.fn<SyncNotifier["notifyBotCanonicalChat"]>(
+      async () => undefined,
+    );
+    const paseo = createMockPaseoApi();
+    const serverHarness = createMockServerContext(paseo.api);
+    const coordinator = new RelayCoordinator({
+      syncNotifier: { notifyBotCanonicalChat },
+    });
+
+    const bridge = new PaseoRelayBridge({
+      server: serverHarness.server,
+      paseo: paseo.api,
+      coordinator,
+    });
+    const stop = await bridge.start();
+
+    await serverHarness.emitHook("agent.permission.after", {
+      agent: {
+        id: "a-bg-helper",
+        workspaceId: "ws-bg",
+        parentAgentId: "a-parent",
+        provider: "antigravity",
+        cwd: "/srv/repo",
+        title: "Background helper",
+        background: true,
+        metadata: {},
+      },
+      requestId: "req-bg-after",
+      resolution: { behavior: "allow", selectedActionId: "allow_once" },
+    });
+
+    expect(notifyBotCanonicalChat).not.toHaveBeenCalled();
+    expect(coordinator.getSnapshot().workers).toEqual([]);
+    expect(coordinator.getSnapshot().needsYou).toEqual([]);
+
+    stop();
+  });
 });
 
 describe("index.server.ts createServerPlugin", () => {
@@ -2074,5 +2113,276 @@ describe("index.server.ts createServerPlugin", () => {
 
     await cleanup();
     expect(serverHarness.hookDisposers.every((h) => h.disposed)).toBe(true);
+  });
+
+  it("hydrates pre-existing labeled workers headlessly on agent.permission.after and permission/question RPCs before snapshot or subscription calls", async () => {
+    const reqNative: AgentPermissionRequest = {
+      id: "req-native-headless",
+      provider: "antigravity",
+      name: "Bash",
+      kind: "tool",
+      title: "Run lint",
+      detail: { type: "shell", command: "npm run lint" },
+      actions: [{ id: "allow_once", label: "Allow Once", behavior: "allow" }],
+    };
+    const reqRpc: AgentPermissionRequest = {
+      id: "req-rpc-headless",
+      provider: "antigravity",
+      name: "Bash",
+      kind: "tool",
+      title: "Run tests",
+      detail: { type: "shell", command: "npm test" },
+      actions: [{ id: "allow_once", label: "Allow Once", behavior: "allow" }],
+    };
+    const reqQuestion: AgentPermissionRequest = {
+      id: "req-q-headless",
+      provider: "antigravity",
+      name: "ask_question",
+      kind: "question",
+      input: { questions: [{ header: "Env", question: "Target env?" }] },
+    };
+
+    const twoBots = (connectionId: string): BotEntry[] => [
+      {
+        connectionId,
+        profile: "poteto",
+        title: "Poteto",
+        served: true,
+        canonicalSessionId: "bot-chat-poteto",
+        isRunning: false,
+        unreadCount: 0,
+        waitingCount: 0,
+        sessions: [
+          {
+            connectionId,
+            profile: "poteto",
+            sessionId: "bot-chat-poteto",
+            title: "Bot Chat",
+            isCanonicalBotChat: true,
+            updatedAt: "2026-12-13T08:00:00.000Z",
+            isRunning: false,
+            unreadCount: 0,
+          },
+        ],
+      },
+      {
+        connectionId,
+        profile: "pr-bot",
+        title: "PR Bot",
+        served: true,
+        canonicalSessionId: "bot-chat-pr-bot",
+        isRunning: false,
+        unreadCount: 0,
+        waitingCount: 0,
+        sessions: [
+          {
+            connectionId,
+            profile: "pr-bot",
+            sessionId: "bot-chat-pr-bot",
+            title: "Bot Chat",
+            isCanonicalBotChat: true,
+            updatedAt: "2026-12-13T08:00:00.000Z",
+            isRunning: false,
+            unreadCount: 0,
+          },
+        ],
+      },
+    ];
+
+    // Sub-case A: native agent.permission.after arrives before any snapshot or subscription RPC.
+    const paseoNative = createMockPaseoApi({
+      workspaces: [
+        makeWorkspace({
+          id: "ws-pr",
+          branch: "pr/42",
+          gitRuntime: {
+            currentBranch: "pr/42",
+            remoteUrl: null,
+            isPaseoOwnedWorktree: true,
+            isDirty: false,
+          },
+        }),
+      ],
+      agents: [
+        makeAgentSnapshot({
+          id: "a-pr-native",
+          workspaceId: "ws-pr",
+          title: "PR reviewer",
+          labels: { "hermes-bot": "pr-bot" },
+          pendingPermissions: [reqNative],
+        }),
+      ],
+    });
+    const harnessNative = createMockServerContext(paseoNative.api);
+    const nativeClients: FakeHermesClientController[] = [];
+    const cleanupNative = createServerPlugin(harnessNative.server, {
+      refreshIntervalMs: 0,
+      createHermesClient: (config) => {
+        const fake = createFakeHermesClient(config);
+        fake.setBots(twoBots(config.connectionId));
+        nativeClients.push(fake);
+        return fake.client;
+      },
+    });
+    await vi.waitFor(() => {
+      expect(nativeClients[0]?.client.getStatus().kind).toBe("connected");
+    });
+
+    await harnessNative.emitHook("agent.permission.after", {
+      agent: {
+        id: "a-pr-native",
+        workspaceId: "ws-pr",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/srv/repo",
+        title: "PR reviewer",
+        background: false,
+        metadata: {},
+      },
+      requestId: "req-native-headless",
+      resolution: { behavior: "allow", selectedActionId: "allow_once" },
+    });
+
+    expect(nativeClients[0]?.submitPromptMock).toHaveBeenCalledTimes(1);
+    expect(nativeClients[0]?.submitPromptMock).toHaveBeenCalledWith(
+      "pr-bot",
+      "bot-chat-pr-bot",
+      expect.stringMatching(/PR reviewer.*branch: pr\/42.*Allow \(allow_once\): Run lint/),
+    );
+    await cleanupNative();
+
+    // Sub-case B: RPC_RESOLVE_PASEO_PERMISSION and RPC_ANSWER_PASEO_QUESTION arrive before any snapshot or subscription.
+    const paseoRpc = createMockPaseoApi({
+      workspaces: [
+        makeWorkspace({
+          id: "ws-pr-rpc",
+          branch: "pr/99",
+          gitRuntime: {
+            currentBranch: "pr/99",
+            remoteUrl: null,
+            isPaseoOwnedWorktree: true,
+            isDirty: false,
+          },
+        }),
+      ],
+      agents: [
+        makeAgentSnapshot({
+          id: "a-pr-rpc",
+          workspaceId: "ws-pr-rpc",
+          title: "PR gatekeeper",
+          labels: { "hermes-bot": "pr-bot" },
+          pendingPermissions: [reqRpc, reqQuestion],
+        }),
+      ],
+    });
+    const harnessRpc = createMockServerContext(paseoRpc.api);
+    const rpcClients: FakeHermesClientController[] = [];
+    const cleanupRpc = createServerPlugin(harnessRpc.server, {
+      refreshIntervalMs: 0,
+      turnStartGraceMs: 15,
+      createHermesClient: (config) => {
+        const fake = createFakeHermesClient(config);
+        fake.setBots(twoBots(config.connectionId));
+        rpcClients.push(fake);
+        return fake.client;
+      },
+    });
+    await vi.waitFor(() => {
+      expect(rpcClients[0]?.client.getStatus().kind).toBe("connected");
+    });
+
+    const rpcPermRes = await harnessRpc.invokeRpc(RPC_RESOLVE_PASEO_PERMISSION, {
+      agentId: "a-pr-rpc",
+      requestId: "req-rpc-headless",
+      behavior: "allow",
+      selectedActionId: "allow_once",
+    });
+    expect(rpcPermRes).toEqual({ ok: true, synced: true });
+    expect(rpcClients[0]?.submitPromptMock).toHaveBeenNthCalledWith(
+      1,
+      "pr-bot",
+      "bot-chat-pr-bot",
+      expect.stringMatching(/PR gatekeeper.*branch: pr\/99.*Allow \(allow_once\): Run tests/),
+    );
+
+    const rpcQuestionRes = await harnessRpc.invokeRpc(RPC_ANSWER_PASEO_QUESTION, {
+      agentId: "a-pr-rpc",
+      requestId: "req-q-headless",
+      answers: [{ selectedOptions: ["staging"] }],
+    });
+    expect(rpcQuestionRes).toEqual({ ok: true, synced: true });
+    expect(rpcClients[0]?.submitPromptMock).toHaveBeenNthCalledWith(
+      2,
+      "pr-bot",
+      "bot-chat-pr-bot",
+      expect.stringMatching(/PR gatekeeper.*branch: pr\/99.*Answer: Target env\?: staging/),
+    );
+
+    await cleanupRpc();
+
+    // Sub-case C: non-permission lifecycle hooks kick off headless hydration for all pre-existing workers.
+    const paseoHook = createMockPaseoApi({
+      workspaces: [
+        makeWorkspace({
+          id: "ws-other",
+          branch: "feat/existing",
+          gitRuntime: {
+            currentBranch: "feat/existing",
+            remoteUrl: null,
+            isPaseoOwnedWorktree: true,
+            isDirty: false,
+          },
+        }),
+      ],
+      agents: [
+        makeAgentSnapshot({
+          id: "a-preexisting",
+          workspaceId: "ws-other",
+          title: "Existing PR agent",
+          labels: { "hermes-bot": "pr-bot" },
+          pendingPermissions: [],
+        }),
+        makeAgentSnapshot({
+          id: "a-active-turn",
+          workspaceId: "ws-other",
+          title: "Active turn agent",
+          labels: {},
+          pendingPermissions: [],
+        }),
+      ],
+    });
+    const listAgentsSpy = vi.spyOn(paseoHook.api.agents, "list");
+    const harnessHook = createMockServerContext(paseoHook.api);
+    const cleanupHook = createServerPlugin(harnessHook.server, {
+      refreshIntervalMs: 0,
+      createHermesClient: (config) => createFakeHermesClient(config).client,
+    });
+
+    await harnessHook.emitHook("agent.turn.before", {
+      agent: {
+        id: "a-active-turn",
+        workspaceId: "ws-other",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/srv/repo",
+        title: "Active turn agent",
+        background: false,
+        metadata: {},
+      },
+      turnId: "turn-1",
+    });
+
+    await vi.waitFor(() => {
+      expect(listAgentsSpy).toHaveBeenCalledTimes(1);
+    });
+    const snapshotAfterHook = await harnessHook.invokeRpc(RPC_GET_SNAPSHOT, {});
+    expect(snapshotAfterHook.workers).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ agentId: "a-preexisting", botProfile: "pr-bot", branch: "feat/existing" }),
+        expect.objectContaining({ agentId: "a-active-turn" }),
+      ]),
+    );
+    expect(listAgentsSpy).toHaveBeenCalledTimes(1);
+    await cleanupHook();
   });
 });

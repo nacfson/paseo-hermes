@@ -303,6 +303,7 @@ export class PaseoRelayBridge {
     const unsubscribers: Array<() => void> = [
       this.server.addHook("agent.create.after", async (payload, context) => {
         this.attachPaseoApi(context.paseo);
+        void this.ensureHydratedIfIdle(context.paseo);
         if (payload.agent.background) {
           return;
         }
@@ -312,6 +313,7 @@ export class PaseoRelayBridge {
 
       this.server.addHook("agent.turn.before", async (payload, context) => {
         this.attachPaseoApi(context.paseo);
+        void this.ensureHydratedIfIdle(context.paseo);
         this.notifyTurnStarted(payload.agent.id);
         if (payload.agent.background) {
           return;
@@ -321,6 +323,7 @@ export class PaseoRelayBridge {
 
       this.server.addHook("agent.turn.after", async (payload, context) => {
         this.attachPaseoApi(context.paseo);
+        void this.ensureHydratedIfIdle(context.paseo);
         if (payload.agent.background) {
           return;
         }
@@ -330,6 +333,7 @@ export class PaseoRelayBridge {
 
       this.server.addHook("agent.permission.before", async (payload, context) => {
         this.attachPaseoApi(context.paseo);
+        void this.ensureHydratedIfIdle(context.paseo);
         if (payload.agent.background) {
           return;
         }
@@ -343,21 +347,27 @@ export class PaseoRelayBridge {
           workspaceId,
           payload.request,
         );
-        const alreadyKnown = this.coordinator
-          .getSnapshot()
-          .workers.some((worker) => worker.agentId === payload.agent.id);
-        if (!alreadyKnown) {
+        if (!this.hasWorker(payload.agent.id)) {
           await this.refreshAndUpsertWorker(context.paseo, payload.agent, "running");
         }
       }),
 
       this.server.addHook("agent.permission.after", async (payload, context) => {
+        if (payload.agent.background) {
+          return;
+        }
         this.attachPaseoApi(context.paseo);
-        await this.handlePermissionAfter(payload.agent.id, payload.requestId, payload.resolution);
+        await this.handlePermissionAfter(
+          payload.agent,
+          payload.requestId,
+          payload.resolution,
+          context.paseo,
+        );
       }),
 
       this.server.addHook("agent.archive.after", async (payload, context) => {
         this.attachPaseoApi(context.paseo);
+        void this.ensureHydratedIfIdle(context.paseo);
         this.bumpAgentEpoch(payload.agent.id);
         this.clearPendingForAgent(payload.agent.id);
         this.resolveTurnWaiters(payload.agent.id, false);
@@ -436,6 +446,9 @@ export class PaseoRelayBridge {
     paseoOverride?: PaseoApi,
   ): Promise<{ synced: boolean }> {
     const paseo = this.requirePaseoApi(paseoOverride);
+    await this.ensureHydratedIfIdle(paseo);
+    await this.ensureWorkerInCoordinator(paseo, input.agentId);
+
     const key = paseoRequestKey(input.agentId, input.requestId);
     const stored = this.pendingRequests.get(key);
     const request = stored?.request ?? (await this.lookupAgentRequest(paseo, input.agentId, input.requestId));
@@ -490,6 +503,9 @@ export class PaseoRelayBridge {
     paseoOverride?: PaseoApi,
   ): Promise<{ synced: boolean }> {
     const paseo = this.requirePaseoApi(paseoOverride);
+    await this.ensureHydratedIfIdle(paseo);
+    await this.ensureWorkerInCoordinator(paseo, input.agentId);
+
     const key = paseoRequestKey(input.agentId, input.requestId);
     const stored = this.pendingRequests.get(key);
     const request = stored?.request ?? (await this.lookupAgentRequest(paseo, input.agentId, input.requestId));
@@ -561,8 +577,33 @@ export class PaseoRelayBridge {
     return this.state.kind === "stopped";
   }
 
+  private hasWorker(agentId: string): boolean {
+    return this.coordinator.getSnapshot().workers.some((worker) => worker.agentId === agentId);
+  }
+
   private attachPaseoApi(paseo: PaseoApi): void {
     this.paseoApi = paseo;
+  }
+
+  private async ensureHydratedIfIdle(paseo?: PaseoApi): Promise<void> {
+    if (paseo) {
+      this.attachPaseoApi(paseo);
+    }
+    if (!this.hydrated && !this.hydrationPromise && !this.isStopped()) {
+      await this.ensureHydrated(paseo).catch(() => undefined);
+    }
+  }
+
+  private async ensureWorkerInCoordinator(
+    paseo: PaseoApi | null,
+    agentId: string,
+    hookAgent?: PluginHookAgent,
+    fallbackStatus: PaseoAgent["status"] = "running",
+  ): Promise<void> {
+    if (!paseo || this.isStopped() || this.hasWorker(agentId)) {
+      return;
+    }
+    await this.refreshAndUpsertWorker(paseo, hookAgent ?? agentId, fallbackStatus);
   }
 
   private requirePaseoApi(override?: PaseoApi): PaseoApi {
@@ -617,15 +658,21 @@ export class PaseoRelayBridge {
   }
 
   private async handlePermissionAfter(
-    agentId: string,
+    hookAgent: PluginHookAgent,
     requestId: string,
     resolution: AgentPermissionResponse,
+    paseo?: PaseoApi,
   ): Promise<void> {
+    const agentId = hookAgent.id;
     const key = paseoRequestKey(agentId, requestId);
     if (this.inFlightResolutions.has(key)) {
       this.deferredAfterEvents.set(key, resolution);
       return;
     }
+
+    await this.ensureHydratedIfIdle(paseo);
+    await this.ensureWorkerInCoordinator(paseo ?? this.paseoApi, agentId, hookAgent, "running");
+
     const stored = this.pendingRequests.get(key);
     this.pendingRequests.delete(key);
 
@@ -860,15 +907,17 @@ export class PaseoRelayBridge {
 
   private async refreshAndUpsertWorker(
     paseo: PaseoApi,
-    hookAgent: PluginHookAgent,
+    agentOrHook: PluginHookAgent | string,
     fallbackStatus: PaseoAgent["status"],
   ): Promise<void> {
-    const expectedEpoch = this.agentEpoch.get(hookAgent.id) ?? 0;
+    const hookAgent = typeof agentOrHook === "string" ? undefined : agentOrHook;
+    const agentId = hookAgent?.id ?? (typeof agentOrHook === "string" ? agentOrHook : "");
+    const expectedEpoch = this.agentEpoch.get(agentId) ?? 0;
 
     let refreshedAgent: PaseoAgent | null = null;
     let project: ProjectPlacementPayload | null = null;
     try {
-      const fetched = await paseo.agents.ref(hookAgent.id).refresh();
+      const fetched = await paseo.agents.ref(agentId).refresh();
       if (fetched) {
         refreshedAgent = fetched.agent;
         project = fetched.project;
@@ -879,7 +928,8 @@ export class PaseoRelayBridge {
 
     if (
       this.isStopped() ||
-      (this.agentEpoch.get(hookAgent.id) ?? 0) !== expectedEpoch ||
+      (this.agentEpoch.get(agentId) ?? 0) !== expectedEpoch ||
+      (!refreshedAgent && !hookAgent) ||
       refreshedAgent?.archivedAt != null ||
       refreshedAgent?.background ||
       refreshedAgent?.internal
@@ -887,31 +937,30 @@ export class PaseoRelayBridge {
       return;
     }
 
-    const workspaceId = refreshedAgent?.workspaceId ?? hookAgent.workspaceId ?? hookAgent.cwd;
+    const workspaceId =
+      refreshedAgent?.workspaceId ?? hookAgent?.workspaceId ?? hookAgent?.cwd ?? refreshedAgent?.cwd ?? agentId;
     let workspace: PaseoWorkspace | undefined;
-    if (refreshedAgent?.workspaceId ?? hookAgent.workspaceId) {
-      const lookupWorkspaceId = refreshedAgent?.workspaceId ?? hookAgent.workspaceId;
-      if (lookupWorkspaceId) {
-        try {
-          workspace = (await paseo.workspaces.ref(lookupWorkspaceId).refresh()) ?? undefined;
-        } catch {
-          // Proceed without workspace diff/branch enrichment if workspace refresh fails.
-        }
+    const lookupWorkspaceId = refreshedAgent?.workspaceId ?? hookAgent?.workspaceId;
+    if (lookupWorkspaceId) {
+      try {
+        workspace = (await paseo.workspaces.ref(lookupWorkspaceId).refresh()) ?? undefined;
+      } catch {
+        // Proceed without workspace diff/branch enrichment if workspace refresh fails.
       }
     }
 
     if (
       this.isStopped() ||
-      (this.agentEpoch.get(hookAgent.id) ?? 0) !== expectedEpoch
+      (this.agentEpoch.get(agentId) ?? 0) !== expectedEpoch
     ) {
       return;
     }
 
     this.coordinator.upsertWorker(
       {
-        agentId: hookAgent.id,
+        agentId,
         workspaceId,
-        title: refreshedAgent?.title ?? hookAgent.title ?? null,
+        title: refreshedAgent?.title ?? hookAgent?.title ?? null,
         branch: resolveBranch(workspace, project),
         model: refreshedAgent?.model ?? null,
         status: refreshedAgent?.status ?? fallbackStatus,
