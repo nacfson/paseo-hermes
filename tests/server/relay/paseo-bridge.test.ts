@@ -39,6 +39,8 @@ import {
   DEFAULT_SETTINGS,
   RELAY_SETTINGS,
   RPC_ANSWER_PASEO_QUESTION,
+  RPC_CREATE_BOT_SESSION,
+  RPC_CREATE_GROUP,
   RPC_DISMISS_ESCALATION,
   RPC_GET_SNAPSHOT,
   RPC_GROUP_CONTROL,
@@ -2098,6 +2100,8 @@ describe("index.server.ts createServerPlugin", () => {
       [
         RPC_GET_SNAPSHOT.name,
         RPC_SEND_BOT_MESSAGE.name,
+        RPC_CREATE_BOT_SESSION.name,
+        RPC_CREATE_GROUP.name,
         RPC_SEND_GROUP_MESSAGE.name,
         RPC_GROUP_CONTROL.name,
         RPC_RESOLVE_PASEO_PERMISSION.name,
@@ -3667,6 +3671,201 @@ describe("index.server.ts createServerPlugin", () => {
     const finalSnap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
     expect(finalSnap.bots[0]?.title).toBe("Fresh Poteto");
     expect(finalSnap.groups[0]?.name).toBe("fresh-room");
+
+    await cleanup();
+  });
+
+  it("handles RPC_CREATE_BOT_SESSION with empty-session retention across refreshes and RPC_CREATE_GROUP", async () => {
+    const paseo = createMockPaseoApi();
+    const serverHarness = createMockServerContext(paseo.api);
+    const createdClients: FakeHermesClientController[] = [];
+
+    let listedSessions = [
+      {
+        connectionId: "zotDebian",
+        profile: "poteto",
+        sessionId: "sess-canonical",
+        title: "Bot Chat",
+        isCanonicalBotChat: true,
+        updatedAt: "2026-12-13T08:00:00.000Z",
+        isRunning: false,
+        unreadCount: 0,
+      },
+    ];
+    let listedGroups: GroupRoomSummary[] = [];
+    const createGroupCalls: Array<{
+      readonly name: string;
+      readonly members: ReadonlyArray<{ readonly profile: string; readonly displayName?: string }>;
+    }> = [];
+
+    const cleanup = createServerPlugin(serverHarness.server, {
+      refreshIntervalMs: 0,
+      createHermesClient: (config) => {
+        const fake = createFakeHermesClient(config);
+        fake.client.listProfiles = async () => [
+          {
+            connectionId: config.connectionId,
+            profile: "poteto",
+            title: "Poteto",
+            served: true,
+            canonicalSessionId: "sess-canonical",
+            isRunning: false,
+            unreadCount: 0,
+            waitingCount: 0,
+            sessions: [],
+          },
+          {
+            connectionId: config.connectionId,
+            profile: "pr-bot",
+            title: "PR Bot",
+            served: true,
+            canonicalSessionId: "sess-pr",
+            isRunning: false,
+            unreadCount: 0,
+            waitingCount: 0,
+            sessions: [],
+          },
+          {
+            connectionId: config.connectionId,
+            profile: "offline-bot",
+            title: "Offline Bot",
+            served: false,
+            canonicalSessionId: null,
+            isRunning: false,
+            unreadCount: 0,
+            waitingCount: 0,
+            sessions: [],
+          },
+        ];
+        fake.client.listSessions = async (profile) =>
+          profile === "poteto" ? [...listedSessions] : [];
+        fake.client.listGroups = async () => [...listedGroups];
+        fake.client.getGroupLog = async () => ({
+          entries: [],
+          approvals: [],
+          escalation: null,
+        });
+        fake.client.createSession = async (profile, title) => ({
+          connectionId: config.connectionId,
+          profile,
+          sessionId: "sess-fresh-empty",
+          title: title ?? "New chat",
+          isCanonicalBotChat: false,
+          updatedAt: "2026-12-13T09:00:00.000Z",
+          isRunning: false,
+          unreadCount: 0,
+          messageCount: 0,
+        });
+        fake.client.createGroup = async (input) => {
+          createGroupCalls.push({ name: input.name, members: input.members });
+          const created: GroupRoomSummary = {
+            connectionId: config.connectionId,
+            roomId: "rm-created-1",
+            name: input.name,
+            members: input.members.map((m) => m.profile),
+            isRunning: false,
+            unreadCount: 0,
+            waitingCount: 0,
+            updatedAt: "2026-12-13T09:05:00.000Z",
+          };
+          listedGroups = [created, ...listedGroups];
+          return created;
+        };
+        createdClients.push(fake);
+        return fake.client;
+      },
+    });
+
+    await vi.waitFor(async () => {
+      const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(snap.bots).toHaveLength(3);
+    });
+
+    // Unserved bot cannot create a session.
+    await expect(
+      serverHarness.invokeRpc(RPC_CREATE_BOT_SESSION, { profile: "offline-bot" }),
+    ).rejects.toThrow("not served");
+
+    // Creating a new empty session immediately appears in the snapshot.
+    const createdSessionRes = await serverHarness.invokeRpc(RPC_CREATE_BOT_SESSION, {
+      profile: "poteto",
+    });
+    expect(createdSessionRes.session.sessionId).toBe("sess-fresh-empty");
+
+    const afterCreateSnap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+    expect(
+      afterCreateSnap.bots.find((b) => b.profile === "poteto")?.sessions.map((s) => s.sessionId),
+    ).toEqual(["sess-canonical", "sess-fresh-empty"]);
+
+    // Survives a refreshBots cycle while /api/sessions (min_messages=1) omits the 0-message session.
+    createdClients[0]?.emitEvent({ kind: "sessions_changed", profiles: ["poteto"] });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const afterEmptyRefreshSnap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+    expect(
+      afterEmptyRefreshSnap.bots
+        .find((b) => b.profile === "poteto")
+        ?.sessions.map((s) => s.sessionId),
+    ).toEqual(["sess-canonical", "sess-fresh-empty"]);
+
+    // Once Hermes returns the persisted session with a real title/preview, it replaces the local entry.
+    listedSessions = [
+      ...listedSessions,
+      {
+        connectionId: "zotDebian",
+        profile: "poteto",
+        sessionId: "sess-fresh-empty",
+        title: "First question",
+        isCanonicalBotChat: false,
+        updatedAt: "2026-12-13T09:02:00.000Z",
+        isRunning: false,
+        unreadCount: 0,
+      },
+    ];
+    createdClients[0]?.emitEvent({ kind: "sessions_changed", profiles: ["poteto"] });
+    await vi.waitFor(async () => {
+      const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      const poteto = snap.bots.find((b) => b.profile === "poteto");
+      expect(poteto?.sessions.find((s) => s.sessionId === "sess-fresh-empty")?.title).toBe(
+        "First question",
+      );
+    });
+
+    // RPC_CREATE_GROUP rejects offline member profiles and insufficient unique handles.
+    await expect(
+      serverHarness.invokeRpc(RPC_CREATE_GROUP, {
+        name: "Bad group",
+        members: ["poteto", "offline-bot"],
+      }),
+    ).rejects.toThrow("not served");
+    await expect(
+      serverHarness.invokeRpc(RPC_CREATE_GROUP, {
+        name: "Dup group",
+        members: ["poteto", "POTETO"],
+      }),
+    ).rejects.toThrow("between 2 and 6");
+
+    // RPC_CREATE_GROUP enriches displayName from bots and updates snapshot immediately.
+    const createdGroupRes = await serverHarness.invokeRpc(RPC_CREATE_GROUP, {
+      name: "Release Crew",
+      members: ["poteto", "pr-bot"],
+    });
+    expect(createdGroupRes.room).toMatchObject({
+      roomId: "rm-created-1",
+      name: "Release Crew",
+      members: ["poteto", "pr-bot"],
+    });
+    expect(createGroupCalls).toEqual([
+      {
+        name: "Release Crew",
+        members: [
+          { profile: "poteto", displayName: "Poteto" },
+          { profile: "pr-bot", displayName: "PR Bot" },
+        ],
+      },
+    ]);
+
+    const afterGroupSnap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+    expect(afterGroupSnap.groups.map((g) => g.roomId)).toContain("rm-created-1");
 
     await cleanup();
   });

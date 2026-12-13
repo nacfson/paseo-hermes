@@ -30,23 +30,27 @@ vi.mock("@getpaseo/plugin/client", () => ({
   useSubscription: () => ({ status: "connecting" }),
 }));
 
-vi.mock("@getpaseo/plugin/client/ui", () => ({
-  AgentChat: () => null,
-  Icon: () => null,
-  Markdown: () => null,
-  ScrollView: () => null,
-  SettingsAction: () => null,
-  SettingsCard: () => null,
-  SettingsInput: () => null,
-  SettingsSection: () => null,
-  SettingsSelect: () => null,
-  SettingsSwitch: () => null,
-  SidebarRow: () => null,
-  SidebarSeparator: () => null,
-  TextInput: () => null,
-  WorkspaceRowBadge: () => null,
-  useToast: () => ({ show: () => undefined, error: () => undefined }),
-}));
+vi.mock("@getpaseo/plugin/client/ui", () => {
+  const Modal = Object.assign(() => null, { Content: () => null });
+  return {
+    AgentChat: () => null,
+    Icon: () => null,
+    Markdown: () => null,
+    Modal,
+    ScrollView: () => null,
+    SettingsAction: () => null,
+    SettingsCard: () => null,
+    SettingsInput: () => null,
+    SettingsSection: () => null,
+    SettingsSelect: () => null,
+    SettingsSwitch: () => null,
+    SidebarRow: () => null,
+    SidebarSeparator: () => null,
+    TextInput: () => null,
+    WorkspaceRowBadge: () => null,
+    useToast: () => ({ show: () => undefined, error: () => undefined }),
+  };
+});
 
 function makeBot(overrides: Partial<BotEntry> = {}): BotEntry {
   return {
@@ -1233,11 +1237,78 @@ describe("MessengerShell and floating composer contracts", () => {
     expect(onSend).toHaveBeenCalledTimes(1);
   });
 
+  it("builds validated CreateGroup payloads and defaults room names from selected bots", async () => {
+    const {
+      buildCreateGroupPayload,
+      getDefaultSelectedGroupProfiles,
+    } = await import("../../client/components/CreateGroupModal.js");
+
+    const bots = [
+      makeBot({ profile: "poteto", title: "Poteto", served: true }),
+      makeBot({ profile: "pr-bot", title: "PR Bot", served: true }),
+      makeBot({ profile: "researcher", title: "Researcher", served: true }),
+      makeBot({ profile: "offline", title: "Offline", served: false }),
+    ];
+
+    expect(getDefaultSelectedGroupProfiles(bots, "poteto")).toEqual(["poteto"]);
+    expect(getDefaultSelectedGroupProfiles(bots, "offline")).toEqual([]);
+    expect(getDefaultSelectedGroupProfiles(bots, undefined)).toEqual([]);
+
+    expect(
+      buildCreateGroupPayload({
+        name: "   ",
+        selectedProfiles: ["poteto", "pr-bot", "POTETO"],
+        bots,
+      }),
+    ).toEqual({
+      ok: true,
+      name: "Poteto, PR Bot",
+      members: ["poteto", "pr-bot"],
+    });
+
+    expect(
+      buildCreateGroupPayload({
+        name: "  eng-delivery  ",
+        selectedProfiles: ["poteto", "researcher"],
+        bots,
+      }),
+    ).toEqual({
+      ok: true,
+      name: "eng-delivery",
+      members: ["poteto", "researcher"],
+    });
+
+    expect(
+      buildCreateGroupPayload({
+        name: "",
+        selectedProfiles: ["poteto"],
+        bots,
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      buildCreateGroupPayload({
+        name: "Invalid",
+        selectedProfiles: ["poteto", "offline"],
+        bots,
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      buildCreateGroupPayload({
+        name: "Reserved",
+        selectedProfiles: ["poteto", "all"],
+        bots,
+      }).ok,
+    ).toBe(false);
+  });
+
   it("passes Paseo client DOM/HTML audit across all Task 6 client files", () => {
     const auditPattern =
       /document\.|window\.|localStorage|navigator\.|<(div|span|p|a|button|input|textarea|select|option|form|label|img|svg|path|canvas|video|audio|ul|ol|li|h[1-6]|table|thead|tbody|tr|td|th|section|article|header|footer|main|nav|aside|pre|code|strong|em|br|hr)[ />]|<\/[a-z]+>|className=|onClick=/;
 
     const files = [
+      "client/components/CreateGroupModal.tsx",
       "client/components/SessionsSidebarRail.tsx",
       "client/components/ChatTimeline.tsx",
       "client/components/MessengerShell.tsx",

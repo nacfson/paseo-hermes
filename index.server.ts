@@ -7,6 +7,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import {
   HermesGatewayClient,
+  type CreateGroupInput,
   type HermesClientConfig,
   type HermesGatewayEvent,
 } from "./server/hermes/client.js";
@@ -17,6 +18,8 @@ import {
   DEFAULT_SETTINGS,
   RELAY_SETTINGS,
   RPC_ANSWER_PASEO_QUESTION,
+  RPC_CREATE_BOT_SESSION,
+  RPC_CREATE_GROUP,
   RPC_DISMISS_ESCALATION,
   RPC_GET_SNAPSHOT,
   RPC_GROUP_CONTROL,
@@ -48,6 +51,10 @@ const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
 const DEFAULT_AVATAR_CACHE_TTL_MS = 300_000;
 const DEFAULT_AVATAR_ERROR_RETRY_MS = 60_000;
 const MAX_GROUP_PREVIEW_CHARS = 120;
+const MAX_RECENTLY_CREATED_SESSIONS_PER_PROFILE = 20;
+const MIN_GROUP_MEMBERS = 2;
+const MAX_GROUP_MEMBERS = 6;
+const RESERVED_GROUP_HANDLES = new Set(["all", "everyone"]);
 const EPOCH_ISO = new Date(0).toISOString();
 
 type HermesPromptItem = Extract<NeedsYouItem, { kind: "hermes_prompt" }>;
@@ -79,6 +86,7 @@ export interface HermesClientLike {
   listProfiles(): Promise<BotEntry[]>;
   listSessions(profile: string): Promise<BotSessionSummary[]>;
   getProfileAsset?(profile: string, asset?: string): Promise<string | null>;
+  createSession?(profile: string, title?: string): Promise<BotSessionSummary>;
   resumeSession(profile: string, sessionId: string): Promise<HermesSessionResumeResult>;
   submitPrompt(
     profile: string,
@@ -94,6 +102,7 @@ export interface HermesClientLike {
     payload: { choice?: string; answer?: string },
   ): Promise<void>;
   listGroups(): Promise<GroupRoomSummary[]>;
+  createGroup?(input: CreateGroupInput): Promise<GroupRoomSummary>;
   getGroupLog(
     roomId: string,
     roomName: string,
@@ -322,6 +331,7 @@ export function createServerPlugin(
   const roomLogGenerations = new Map<string, number>();
 
   const avatarCache = new Map<string, AvatarCacheEntry>();
+  const recentlyCreatedSessions = new Map<string, BotSessionSummary[]>();
 
   const sessionPrompts = new Map<string, HermesPromptItem[]>();
   const sessionEventListeners = new Set<
@@ -521,6 +531,59 @@ export function createServerPlugin(
     coordinator.setGroupAttention(roomId, log.approvals, log.escalation);
   }
 
+  function recordRecentlyCreatedSession(
+    profile: string,
+    session: BotSessionSummary,
+  ): void {
+    const existing = recentlyCreatedSessions.get(profile) ?? [];
+    const next = [
+      session,
+      ...existing.filter((item) => item.sessionId !== session.sessionId),
+    ].slice(0, MAX_RECENTLY_CREATED_SESSIONS_PER_PROFILE);
+    recentlyCreatedSessions.set(profile, next);
+  }
+
+  function mergeRecentlyCreatedSessions(
+    profile: string,
+    sessions: readonly BotSessionSummary[],
+    fetchedSessionIds: ReadonlySet<string> | null,
+  ): BotSessionSummary[] {
+    const stored = recentlyCreatedSessions.get(profile);
+    if (!stored || stored.length === 0) {
+      return [...sessions];
+    }
+
+    let remaining = stored;
+    if (fetchedSessionIds) {
+      remaining = stored.filter((item) => !fetchedSessionIds.has(item.sessionId));
+      if (remaining.length === 0) {
+        recentlyCreatedSessions.delete(profile);
+        return [...sessions];
+      }
+      if (remaining.length !== stored.length) {
+        recentlyCreatedSessions.set(profile, remaining);
+      }
+    }
+
+    const existingIds = new Set(sessions.map((item) => item.sessionId));
+    const missing = remaining.filter((item) => !existingIds.has(item.sessionId));
+    if (missing.length === 0) {
+      return [...sessions];
+    }
+
+    const canonical: BotSessionSummary[] = [];
+    const regular: BotSessionSummary[] = [];
+    for (const item of [...sessions, ...missing]) {
+      if (item.isCanonicalBotChat) {
+        canonical.push(item);
+      } else {
+        regular.push(item);
+      }
+    }
+    regular.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    return [...canonical, ...regular];
+  }
+
   async function refreshBots(client: HermesClientLike): Promise<void> {
     if (disposed || activeClient !== client || client.getStatus().kind !== "connected") {
       return;
@@ -530,41 +593,66 @@ export function createServerPlugin(
     if (disposed || activeClient !== client || botRefreshGeneration !== generation) {
       return;
     }
-    const enriched = await Promise.all(
-      profiles.map(async (bot): Promise<BotEntry> => {
-        try {
-          const [sessionsResult, avatarResult] = await Promise.allSettled([
-            bot.served
-              ? client.listSessions(bot.profile)
-              : Promise.resolve<BotSessionSummary[] | null>(null),
-            resolveBotAvatar(client, bot),
-          ]);
-          const fetchedSessions =
-            sessionsResult.status === "fulfilled" ? sessionsResult.value : null;
-          const baseSessions = fetchedSessions !== null ? fetchedSessions : bot.sessions;
-          const canonicalSessionId =
-            bot.canonicalSessionId ??
-            baseSessions.find((session) => session.isCanonicalBotChat)?.sessionId ??
-            null;
-          const sessions = bot.served
-            ? ensureCanonicalSession(bot, baseSessions, canonicalSessionId)
-            : baseSessions;
-          const avatarDataUrl =
-            avatarResult.status === "fulfilled" ? avatarResult.value : undefined;
-          return {
-            ...bot,
-            canonicalSessionId,
-            sessions,
-            ...(avatarDataUrl !== undefined ? { avatarDataUrl } : {}),
-          };
-        } catch {
-          return bot;
-        }
-      }),
+    const enrichedResults = await Promise.all(
+      profiles.map(
+        async (
+          bot,
+        ): Promise<{
+          readonly bot: BotEntry;
+          readonly fetchedSessionIds: ReadonlySet<string> | null;
+        }> => {
+          try {
+            const [sessionsResult, avatarResult] = await Promise.allSettled([
+              bot.served
+                ? client.listSessions(bot.profile)
+                : Promise.resolve<BotSessionSummary[] | null>(null),
+              resolveBotAvatar(client, bot),
+            ]);
+            const fetchedSessions =
+              sessionsResult.status === "fulfilled" ? sessionsResult.value : null;
+            const baseSessions = fetchedSessions !== null ? fetchedSessions : bot.sessions;
+            const canonicalSessionId =
+              bot.canonicalSessionId ??
+              baseSessions.find((session) => session.isCanonicalBotChat)?.sessionId ??
+              null;
+            const sessions = bot.served
+              ? ensureCanonicalSession(bot, baseSessions, canonicalSessionId)
+              : baseSessions;
+            const avatarDataUrl =
+              avatarResult.status === "fulfilled" ? avatarResult.value : undefined;
+            return {
+              bot: {
+                ...bot,
+                canonicalSessionId,
+                sessions,
+                ...(avatarDataUrl !== undefined ? { avatarDataUrl } : {}),
+              },
+              fetchedSessionIds:
+                fetchedSessions !== null
+                  ? new Set(fetchedSessions.map((session) => session.sessionId))
+                  : null,
+            };
+          } catch {
+            return { bot, fetchedSessionIds: null };
+          }
+        },
+      ),
     );
     if (disposed || activeClient !== client || botRefreshGeneration !== generation) {
       return;
     }
+    const enriched = enrichedResults.map(({ bot, fetchedSessionIds }) =>
+      bot.served
+        ? {
+            ...bot,
+            sessions: mergeRecentlyCreatedSessions(
+              bot.profile,
+              bot.sessions,
+              fetchedSessionIds,
+            ),
+          }
+        : bot,
+    );
     coordinator.setBots(enriched);
   }
 
@@ -675,6 +763,7 @@ export function createServerPlugin(
     activeClient = null;
     activeClientConfig = null;
     sessionPrompts.clear();
+    recentlyCreatedSessions.clear();
     clearAvatarCache();
     botRefreshGeneration += 1;
     groupRefreshGeneration += 1;
@@ -866,6 +955,104 @@ export function createServerPlugin(
     await client.submitPrompt(input.profile, input.sessionId, input.text, submissionId);
     const ok: true = true;
     return { ok, submissionId };
+  });
+
+  server.handle(RPC_CREATE_BOT_SESSION, async (input) => {
+    const client = await ensureConnectedClient();
+    if (!client.createSession) {
+      throw new Error("Hermes gateway client does not support creating sessions");
+    }
+    const knownBot = coordinator
+      .getSnapshot()
+      .bots.find((bot) => bot.profile === input.profile);
+    if (knownBot && !knownBot.served) {
+      throw new Error(
+        `Profile @${input.profile} is not served by the shared Hermes gateway`,
+      );
+    }
+    const session = await client.createSession(input.profile, input.title);
+    if (!disposed && activeClient === client) {
+      recordRecentlyCreatedSession(input.profile, session);
+      const currentBots = coordinator.getSnapshot().bots;
+      let matchedBot = false;
+      const nextBots = currentBots.map((bot) => {
+        if (bot.profile !== input.profile) {
+          return bot;
+        }
+        matchedBot = true;
+        return {
+          ...bot,
+          sessions: mergeRecentlyCreatedSessions(input.profile, bot.sessions, null),
+        };
+      });
+      if (matchedBot) {
+        coordinator.setBots(nextBots);
+      } else {
+        void refreshBots(client).catch(() => undefined);
+      }
+    }
+    return { session };
+  });
+
+  server.handle(RPC_CREATE_GROUP, async (input) => {
+    const client = await ensureConnectedClient();
+    if (!client.createGroup) {
+      throw new Error("Hermes gateway client does not support creating groups");
+    }
+    const botsByProfile = new Map(
+      coordinator.getSnapshot().bots.map((bot) => [bot.profile, bot]),
+    );
+    const seenHandles = new Set<string>();
+    const memberInputs: Array<{ readonly profile: string; readonly displayName?: string }> = [];
+
+    for (const rawMember of input.members) {
+      const profile = rawMember.trim();
+      if (!profile) {
+        continue;
+      }
+      const handleKey = profile.toLowerCase();
+      if (RESERVED_GROUP_HANDLES.has(handleKey)) {
+        throw new Error(`Profile "@${profile}" cannot be used as a group member`);
+      }
+      if (seenHandles.has(handleKey)) {
+        continue;
+      }
+      const knownBot = botsByProfile.get(profile);
+      if (knownBot && !knownBot.served) {
+        throw new Error(
+          `Profile @${profile} is not served by the shared Hermes gateway`,
+        );
+      }
+      seenHandles.add(handleKey);
+      const displayName = nonEmpty(knownBot?.title);
+      memberInputs.push({
+        profile,
+        ...(displayName ? { displayName } : {}),
+      });
+    }
+
+    if (
+      memberInputs.length < MIN_GROUP_MEMBERS ||
+      memberInputs.length > MAX_GROUP_MEMBERS
+    ) {
+      throw new Error(
+        `Group rooms require between ${MIN_GROUP_MEMBERS} and ${MAX_GROUP_MEMBERS} unique members`,
+      );
+    }
+
+    const room = await client.createGroup({
+      name: input.name,
+      members: memberInputs,
+    });
+    if (!disposed && activeClient === client) {
+      const currentGroups = coordinator.getSnapshot().groups;
+      coordinator.setGroups([
+        room,
+        ...currentGroups.filter((existing) => existing.roomId !== room.roomId),
+      ]);
+      void refreshGroups(client, [room.roomId]).catch(() => undefined);
+    }
+    return { room };
   });
 
   server.handle(RPC_SEND_GROUP_MESSAGE, async (input) => {

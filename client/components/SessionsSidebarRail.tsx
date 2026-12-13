@@ -43,6 +43,11 @@ export interface SessionsSidebarRailProps {
   readonly theme: PluginTheme;
   readonly compact: boolean;
   readonly onCloseCompact?: () => void;
+  readonly onCreateSession?: () => void;
+  readonly creatingSession?: boolean;
+  readonly canCreateSession?: boolean;
+  readonly onOpenCreateGroup?: () => void;
+  readonly canCreateGroup?: boolean;
 }
 
 function cleanSingleLine(value: string | null | undefined): string {
@@ -161,6 +166,11 @@ export function SessionsSidebarRail({
   theme,
   compact,
   onCloseCompact,
+  onCreateSession,
+  creatingSession = false,
+  canCreateSession = false,
+  onOpenCreateGroup,
+  canCreateGroup = true,
 }: SessionsSidebarRailProps) {
   const [query, setQuery] = useState("");
   const targetKey = mode.kind === "bot" ? `bot:${mode.profile}` : "group";
@@ -294,6 +304,88 @@ export function SessionsSidebarRail({
         onSelectBot={handleSelectBot}
         theme={theme}
       />
+
+      {(mode.kind === "bot" && (onCreateSession || onOpenCreateGroup)) ||
+      (mode.kind === "group" && onOpenCreateGroup) ? (
+        <View style={styles.actionsBar}>
+          {mode.kind === "bot" && onCreateSession ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                creatingSession ? "Creating session" : "New session"
+              }
+              disabled={!canCreateSession || creatingSession}
+              onPress={onCreateSession}
+              style={[
+                styles.actionButton,
+                {
+                  backgroundColor: theme.colors.surface2,
+                  borderColor:
+                    canCreateSession && !creatingSession
+                      ? theme.colors.accent
+                      : theme.colors.border,
+                  opacity: !canCreateSession || creatingSession ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Icon
+                name="SquarePen"
+                size={13}
+                color={
+                  canCreateSession && !creatingSession
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted
+                }
+              />
+              <Text
+                style={[styles.actionButtonText, { color: theme.colors.foreground }]}
+                numberOfLines={1}
+              >
+                {creatingSession ? "Creating..." : "New Session"}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {onOpenCreateGroup ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="New group"
+              disabled={!canCreateGroup}
+              onPress={onOpenCreateGroup}
+              style={[
+                styles.actionButton,
+                {
+                  backgroundColor:
+                    mode.kind === "group"
+                      ? theme.colors.surface2
+                      : theme.colors.surface0,
+                  borderColor:
+                    mode.kind === "group" && canCreateGroup
+                      ? theme.colors.accent
+                      : theme.colors.border,
+                  opacity: canCreateGroup ? 1 : 0.5,
+                },
+              ]}
+            >
+              <Icon
+                name={mode.kind === "group" ? "Plus" : "Users"}
+                size={13}
+                color={
+                  mode.kind === "group" && canCreateGroup
+                    ? theme.colors.accent
+                    : theme.colors.foreground
+                }
+              />
+              <Text
+                style={[styles.actionButtonText, { color: theme.colors.foreground }]}
+                numberOfLines={1}
+              >
+                New Group
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
 
       <View style={styles.searchWrap}>
         <View
@@ -840,6 +932,30 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderRadius: 999,
     padding: 2,
+  },
+  actionsBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingTop: 10,
+  },
+  actionButton: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 9,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+  },
+  actionButtonText: {
+    fontSize: 12,
+    fontWeight: "600",
+    flexShrink: 1,
   },
   searchWrap: {
     paddingHorizontal: 10,

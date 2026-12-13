@@ -1,18 +1,21 @@
-import type { PluginScreenProps } from "@getpaseo/plugin/client";
-import { ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
+import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import {
   type ScrollView as NativeScrollView,
+  Pressable,
   StyleSheet,
   Text,
   View,
 } from "react-native";
+import { RPC_CREATE_BOT_SESSION } from "../../shared/contracts.js";
 import {
   type AvatarStatusTone,
   BotAvatar,
   buildBotsByProfileMap,
 } from "../components/BotAvatar.js";
 import { BotTimelineFeed } from "../components/ChatTimeline.js";
+import { CreateGroupModal } from "../components/CreateGroupModal.js";
 import { MessengerShell } from "../components/MessengerShell.js";
 import { RelayPane } from "../components/RelayPane.js";
 import {
@@ -55,6 +58,7 @@ export function BotChatScreen({
   openScreen,
 }: PluginScreenProps) {
   const toast = useToast();
+  const invokeCreateSession = useRpc(RPC_CREATE_BOT_SESSION);
   const { snapshot, status: snapshotStatus, error: snapshotError, refresh } =
     useRelaySnapshot(host.id);
   const prefs = useUiPrefs();
@@ -63,9 +67,12 @@ export function BotChatScreen({
     useState<BotSessionManualSelection | null>(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [creatingSession, setCreatingSession] = useState(false);
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const transcriptRef = useRef<NativeScrollView>(null);
   const pinnedToBottomRef = useRef(true);
+  const currentProfileRef = useRef("");
 
   const requestedProfile = params.profile?.trim();
   const requestedSessionId = params.sessionId?.trim();
@@ -84,6 +91,12 @@ export function BotChatScreen({
     requestedSessionId,
     manualSelection,
   });
+  currentProfileRef.current = selection.profile;
+  const isConnected = snapshot?.connection.kind === "connected";
+  const canCreateSession = Boolean(
+    isConnected && selection.bot?.served && selection.profile,
+  );
+  const canCreateGroup = isConnected;
 
   const stream = useBotSessionStream(
     selection.profile,
@@ -190,6 +203,37 @@ export function BotChatScreen({
     }
   }
 
+  async function handleCreateSession() {
+    const targetProfile = selection.profile;
+    if (!canCreateSession || creatingSession || !targetProfile) {
+      return;
+    }
+    setCreatingSession(true);
+    setSendError(null);
+    try {
+      const { session } = await invokeCreateSession({
+        profile: targetProfile,
+      });
+      if (currentProfileRef.current === targetProfile) {
+        pinnedToBottomRef.current = true;
+        setDraft("");
+        setManualSelection({
+          profile: targetProfile,
+          sessionId: session.sessionId,
+        });
+        if (layout.compact) {
+          setCompactPane("chat");
+        }
+      }
+    } catch (error) {
+      const message = toErrorMessage(error);
+      setSendError(message);
+      toast.error(message);
+    } finally {
+      setCreatingSession(false);
+    }
+  }
+
   const hasTimelineContent =
     stream.messages.length > 0 ||
     stream.pendingPrompts.length > 0 ||
@@ -292,6 +336,44 @@ export function BotChatScreen({
               theme={theme}
             />
           ) : null}
+          {!paneVisibility.showSessions ? (
+            <>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={
+                  creatingSession ? "Creating session" : "New session"
+                }
+                disabled={!canCreateSession || creatingSession}
+                onPress={() => void handleCreateSession()}
+                style={[
+                  styles.headerActionButton,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    opacity: !canCreateSession || creatingSession ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon name="SquarePen" size={14} color={theme.colors.foreground} />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="New group"
+                disabled={!canCreateGroup}
+                onPress={() => setCreateGroupOpen(true)}
+                style={[
+                  styles.headerActionButton,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    opacity: canCreateGroup ? 1 : 0.5,
+                  },
+                ]}
+              >
+                <Icon name="Users" size={14} color={theme.colors.foreground} />
+              </Pressable>
+            </>
+          ) : null}
           <WorkersToggleButton
             open={paneVisibility.showWorkers}
             workerCount={linkedWorkers.length}
@@ -328,6 +410,11 @@ export function BotChatScreen({
             theme={theme}
             compact={layout.compact}
             onCloseCompact={() => setCompactPane("chat")}
+            onCreateSession={() => void handleCreateSession()}
+            creatingSession={creatingSession}
+            canCreateSession={canCreateSession}
+            onOpenCreateGroup={() => setCreateGroupOpen(true)}
+            canCreateGroup={canCreateGroup}
           />
         }
         relayPane={
@@ -408,6 +495,37 @@ export function BotChatScreen({
               <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
                 No active chat session available for @{selection.profile}.
               </Text>
+              {canCreateSession ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    creatingSession ? "Creating session" : "Start new session"
+                  }
+                  disabled={creatingSession}
+                  onPress={() => void handleCreateSession()}
+                  style={[
+                    styles.emptyCtaButton,
+                    {
+                      backgroundColor: theme.colors.accent,
+                      opacity: creatingSession ? 0.6 : 1,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name="SquarePen"
+                    size={14}
+                    color={theme.colors.accentForeground}
+                  />
+                  <Text
+                    style={[
+                      styles.emptyCtaText,
+                      { color: theme.colors.accentForeground },
+                    ]}
+                  >
+                    {creatingSession ? "Creating..." : "New Session"}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : !stream.hasLoaded && !stream.error ? (
             <View style={styles.emptyBox}>
@@ -460,6 +578,20 @@ export function BotChatScreen({
           theme={theme}
         />
       </MessengerShell>
+
+      <CreateGroupModal
+        open={createGroupOpen}
+        onOpenChange={setCreateGroupOpen}
+        bots={snapshot?.bots ?? []}
+        initialProfile={selection.profile}
+        openScreen={openScreen}
+        theme={theme}
+        onCreated={() => {
+          if (layout.compact) {
+            setCompactPane("chat");
+          }
+        }}
+      />
     </View>
   );
 }
@@ -526,6 +658,14 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
   },
+  headerActionButton: {
+    width: 32,
+    height: 32,
+    borderWidth: 1,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   transcriptScroll: {
     flex: 1,
   },
@@ -550,10 +690,23 @@ const styles = StyleSheet.create({
     paddingVertical: 28,
     paddingHorizontal: 16,
     alignItems: "center",
+    gap: 12,
   },
   emptyText: {
     fontSize: 13,
     lineHeight: 19,
     textAlign: "center",
+  },
+  emptyCtaButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderRadius: 9,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  emptyCtaText: {
+    fontSize: 13,
+    fontWeight: "600",
   },
 });

@@ -10,10 +10,12 @@ import type {
   SessionStreamEvent,
 } from "../../shared/types.js";
 import {
+  parseGroupCreateResult,
   parseGroupLog,
   parseGroupsList,
   parseProfileAssetResult,
   parseProfilesList,
+  parseSessionCreateResult,
   parseSessionResumeSnapshot,
   parseSessionStreamFrame,
   parseSessionsList,
@@ -36,6 +38,20 @@ const MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_TRACKED_SECRETS = 5_000;
 const GATEWAY_WS_PROTOCOL = "hermes-gateway-v1";
 const GATEWAY_WS_TICKET_PREFIX = "hermes-gateway-ticket.";
+const MIN_GROUP_MEMBERS = 2;
+const MAX_GROUP_MEMBERS = 6;
+const RESERVED_GROUP_HANDLES = new Set(["all", "everyone"]);
+
+export interface CreateGroupMemberInput {
+  readonly profile: string;
+  readonly displayName?: string;
+}
+
+export interface CreateGroupInput {
+  readonly name: string;
+  readonly members: readonly CreateGroupMemberInput[];
+  readonly roomId?: string;
+}
 
 export interface HermesClientConfig {
   connectionId: string;
@@ -492,6 +508,33 @@ export class HermesGatewayClient {
     return parseProfileAssetResult(raw);
   }
 
+  /** Creates a new non-canonical local session for one served bot profile via `session.create`. */
+  async createSession(
+    profile: string,
+    title?: string,
+  ): Promise<BotSessionSummary> {
+    const trimmedProfile = profile.trim();
+    if (!trimmedProfile) {
+      throw new HermesGatewayError("invalid_params", "profile must be non-empty");
+    }
+    const trimmedTitle = nonEmpty(title);
+    const params: Record<string, unknown> = {
+      profile: trimmedProfile,
+      source: "local",
+      follow_profile_config: true,
+    };
+    if (trimmedTitle) {
+      params.title = trimmedTitle;
+    }
+    const raw = await this.sendRpc("session.create", params);
+    return parseSessionCreateResult(
+      raw,
+      this.config.connectionId,
+      trimmedProfile,
+      trimmedTitle,
+    );
+  }
+
   /** Attaches to a Hermes session via `session.resume`, registers it for reconnect, and returns the parsed snapshot. */
   async resumeSession(
     profile: string,
@@ -589,6 +632,64 @@ export class HermesGatewayClient {
   async listGroups(): Promise<GroupRoomSummary[]> {
     const raw = await this.sendRpc("groups.list", {});
     return parseGroupsList(raw, this.config.connectionId);
+  }
+
+  /** Creates a hosted group room with 2 to 6 unique local bot profiles via `groups.create`. */
+  async createGroup(input: CreateGroupInput): Promise<GroupRoomSummary> {
+    const trimmedName = input.name.trim();
+    if (!trimmedName) {
+      throw new HermesGatewayError("invalid_params", "Group name must be non-empty");
+    }
+
+    const seenHandles = new Set<string>();
+    const wireMembers: Array<{
+      member_id: string;
+      profile: string;
+      handle: string;
+      display_name?: string;
+    }> = [];
+
+    for (const member of input.members) {
+      const profile = member.profile.trim();
+      if (!profile) {
+        throw new HermesGatewayError("invalid_params", "Member profile must be non-empty");
+      }
+      const handleKey = profile.toLowerCase();
+      if (RESERVED_GROUP_HANDLES.has(handleKey)) {
+        throw new HermesGatewayError(
+          "invalid_params",
+          `Profile "${profile}" cannot be used as a group handle`,
+        );
+      }
+      if (seenHandles.has(handleKey)) {
+        continue;
+      }
+      seenHandles.add(handleKey);
+      const displayName = nonEmpty(member.displayName);
+      wireMembers.push({
+        member_id: profile,
+        profile,
+        handle: profile,
+        ...(displayName ? { display_name: displayName } : {}),
+      });
+    }
+
+    if (
+      wireMembers.length < MIN_GROUP_MEMBERS ||
+      wireMembers.length > MAX_GROUP_MEMBERS
+    ) {
+      throw new HermesGatewayError(
+        "invalid_params",
+        `Group rooms require between ${MIN_GROUP_MEMBERS} and ${MAX_GROUP_MEMBERS} unique members`,
+      );
+    }
+
+    const raw = await this.sendRpc("groups.create", {
+      room_id: nonEmpty(input.roomId) ?? randomUUID(),
+      name: trimmedName,
+      members: wireMembers,
+    });
+    return parseGroupCreateResult(raw, this.config.connectionId);
   }
 
   /** Reads room event log entries, pending room approvals, and active `@user` escalations via `groups.log`. */

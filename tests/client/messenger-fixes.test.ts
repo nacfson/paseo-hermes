@@ -124,6 +124,12 @@ const ScrollViewHost = makeHostComponent("ScrollView");
 const TextInputHost = makeHostComponent("TextInput");
 const IconHost = makeHostComponent("Icon");
 const MarkdownHost = makeHostComponent("Markdown");
+const ModalContentHost = makeHostComponent("Modal.Content");
+const ModalHost = Object.assign(makeHostComponent("Modal"), {
+  Content: ModalContentHost,
+});
+
+const rpcMockHandlers = new Map<string, (input: unknown) => Promise<unknown>>();
 
 vi.mock("react-native", () => ({
   Image: ImageHost,
@@ -139,7 +145,13 @@ vi.mock("react-native", () => ({
 }));
 
 vi.mock("@getpaseo/plugin/client", () => ({
-  useRpc: () => async () => ({}),
+  useRpc: (contract: { name: string }) => async (input: unknown) => {
+    const handler = rpcMockHandlers.get(contract.name);
+    if (handler) {
+      return handler(input);
+    }
+    return {};
+  },
   useSettings: () => ({
     status: "ready",
     saving: false,
@@ -155,6 +167,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
   AgentChat: makeHostComponent("AgentChat"),
   Icon: IconHost,
   Markdown: MarkdownHost,
+  Modal: ModalHost,
   ScrollView: ScrollViewHost,
   SettingsAction: makeHostComponent("SettingsAction"),
   SettingsCard: makeHostComponent("SettingsCard"),
@@ -260,6 +273,17 @@ function expandNode(node: unknown): MountedNode | MountedNode[] {
     const element = node as { type: unknown; props: Record<string, unknown> };
     if (typeof element.type === "function") {
       const fn = element.type as (props: Record<string, unknown>) => unknown;
+      if (fn === ModalHost) {
+        if (!element.props.open) {
+          return null;
+        }
+        const expanded = expandNode(element.props.children);
+        return {
+          type: fn,
+          props: element.props,
+          children: Array.isArray(expanded) ? expanded : [expanded],
+        };
+      }
       if (
         fn === ViewHost ||
         fn === TextHost ||
@@ -268,7 +292,8 @@ function expandNode(node: unknown): MountedNode | MountedNode[] {
         fn === ScrollViewHost ||
         fn === TextInputHost ||
         fn === IconHost ||
-        fn === MarkdownHost
+        fn === MarkdownHost ||
+        fn === ModalContentHost
       ) {
         const rawChildren = element.props.children;
         const expanded = expandNode(rawChildren);
@@ -289,11 +314,11 @@ function renderWithHooks(renderFn: () => unknown): MountedTree {
   hookState.cursor = 0;
   hookState.pendingEffects = [];
   const raw = renderFn();
+  const tree = expandNode(raw);
   for (const effect of hookState.pendingEffects) {
     hookState.slots[effect.slotIndex] = { value: undefined, deps: effect.deps };
     effect.fn();
   }
-  const tree = expandNode(raw);
   if (!tree || Array.isArray(tree) || typeof tree !== "object") {
     throw new Error("Expected mounted tree root");
   }
@@ -416,6 +441,7 @@ function makeScreenProps(
 describe("Final review fix wave component behavior", () => {
   beforeEach(() => {
     resetHookState();
+    rpcMockHandlers.clear();
     const snapshot = makeSnapshot();
     mockState.relaySnapshot = {
       snapshot,
@@ -810,5 +836,118 @@ describe("Final review fix wave component behavior", () => {
     const renamedImg = findNodes(renamedMounted, (n) => n.type === ImageHost)[0];
     expect(firstImg?.props.accessibilityLabel).toBe("Poteto avatar");
     expect(renamedImg?.props.accessibilityLabel).toBe("Poteto Prime avatar");
+  });
+
+  it("creates a new bot session from the sidebar button and creates a new group room from the modal", async () => {
+    const { BotChatScreen } = await import("../../client/screens/BotChatScreen.js");
+    const {
+      RPC_CREATE_BOT_SESSION,
+      RPC_CREATE_GROUP,
+    } = await import("../../shared/contracts.js");
+
+    const prBot = makeBot({
+      profile: "pr-bot",
+      title: "PR Bot",
+      canonicalSessionId: "sess-pr",
+      sessions: [],
+    });
+    const snapshot = makeSnapshot({
+      bots: [makeBot(), prBot],
+    });
+    mockState.relaySnapshot = {
+      ...mockState.relaySnapshot,
+      snapshot,
+    };
+
+    const createSessionCalls: unknown[] = [];
+    const createGroupCalls: unknown[] = [];
+    rpcMockHandlers.set(RPC_CREATE_BOT_SESSION.name, async (input) => {
+      createSessionCalls.push(input);
+      return {
+        session: {
+          connectionId: "zotDebian",
+          profile: "poteto",
+          sessionId: "sess-created-42",
+          title: "New chat",
+          isCanonicalBotChat: false,
+          updatedAt: "2026-12-13T10:00:00Z",
+          isRunning: false,
+          unreadCount: 0,
+          messageCount: 0,
+        },
+      };
+    });
+    rpcMockHandlers.set(RPC_CREATE_GROUP.name, async (input) => {
+      createGroupCalls.push(input);
+      return {
+        room: {
+          connectionId: "zotDebian",
+          roomId: "rm-new-7",
+          name: "Poteto, PR Bot",
+          members: ["poteto", "pr-bot"],
+          isRunning: false,
+          unreadCount: 0,
+          waitingCount: 0,
+          updatedAt: "2026-12-13T10:01:00Z",
+        },
+      };
+    });
+
+    const props = makeScreenProps({ profile: "poteto", sessionId: "sess-1" }, false);
+    const renderBot = () => BotChatScreen(props);
+
+    const tree1 = renderWithHooks(renderBot);
+    const newSessionBtn = findNodes(
+      tree1,
+      (node) =>
+        node.type === PressableHost && node.props.accessibilityLabel === "New session",
+    );
+    expect(newSessionBtn.length).toBeGreaterThanOrEqual(1);
+    (newSessionBtn[0]!.props.onPress as () => void)();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(createSessionCalls).toEqual([{ profile: "poteto" }]);
+    const tree2 = renderWithHooks(renderBot);
+    expect(collectText(tree2)).toContain("sess-created-42");
+
+    // Open New Group modal, pick @pr-bot (@poteto is pre-selected via open effect), and submit.
+    const newGroupBtn = findNodes(
+      tree2,
+      (node) =>
+        node.type === PressableHost && node.props.accessibilityLabel === "New group",
+    );
+    expect(newGroupBtn.length).toBeGreaterThanOrEqual(1);
+    (newGroupBtn[0]!.props.onPress as () => void)();
+
+    // First render triggers the modal open effect that pre-selects @poteto.
+    renderWithHooks(renderBot);
+    const modalOpenTree = renderWithHooks(renderBot);
+    const prCheckbox = findNodes(
+      modalOpenTree,
+      (node) =>
+        node.type === PressableHost &&
+        node.props.accessibilityLabel === "Select PR Bot (@pr-bot)",
+    );
+    expect(prCheckbox).toHaveLength(1);
+    (prCheckbox[0]!.props.onPress as () => void)();
+
+    const modalReadyTree = renderWithHooks(renderBot);
+    const createGroupSubmit = findNodes(
+      modalReadyTree,
+      (node) =>
+        node.type === PressableHost && node.props.accessibilityLabel === "Create group",
+    );
+    expect(createGroupSubmit).toHaveLength(1);
+    expect(createGroupSubmit[0]!.props.disabled).toBe(false);
+    (createGroupSubmit[0]!.props.onPress as () => void)();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(createGroupCalls).toEqual([
+      { name: "Poteto, PR Bot", members: ["poteto", "pr-bot"] },
+    ]);
+    expect(props.openScreen).toHaveBeenCalledWith({
+      screenId: "group-chat",
+      params: { roomId: "rm-new-7", roomName: "Poteto, PR Bot" },
+    });
   });
 });

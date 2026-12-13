@@ -13,10 +13,12 @@ import {
   HermesProtocolError,
   MAX_AVATAR_DATA_URL_CHARS,
   hasUserEscalationMention,
+  parseGroupCreateResult,
   parseGroupLog,
   parseGroupsList,
   parseProfileAssetResult,
   parseProfilesList,
+  parseSessionCreateResult,
   parseSessionResumeSnapshot,
   parseSessionStreamFrame,
   parseSessionsList,
@@ -1458,6 +1460,80 @@ describe("Hermes protocol parsers", () => {
         kind: "message",
         mentions: ["poteto", "user", "ops-bot_v2", "qa-1"],
       });
+    });
+
+    it("parses session.create and groups.create payloads with strict validation", () => {
+      const created = parseSessionCreateResult(
+        {
+          session_id: "live-1",
+          stored_session_id: "stored-1",
+          message_count: 0,
+          messages: [],
+          info: {
+            started_at: 1793978900,
+            last_active_at: 1793978910,
+            running: false,
+          },
+        },
+        "zotDebian",
+        "poteto",
+      );
+      expect(BotSessionSummarySchema.parse(created)).toEqual({
+        connectionId: "zotDebian",
+        profile: "poteto",
+        sessionId: "stored-1",
+        title: "New chat",
+        isCanonicalBotChat: false,
+        updatedAt: new Date(1793978910 * 1000).toISOString(),
+        isRunning: false,
+        unreadCount: 0,
+        messageCount: 0,
+      });
+
+      const titled = parseSessionCreateResult(
+        { session_id: "live-2" },
+        "zotDebian",
+        "poteto",
+        "Custom thread",
+      );
+      expect(titled.sessionId).toBe("live-2");
+      expect(titled.title).toBe("Custom thread");
+
+      expect(() =>
+        parseSessionCreateResult({ message_count: 0 }, "zotDebian", "poteto"),
+      ).toThrow(HermesProtocolError);
+
+      const room = parseGroupCreateResult(
+        {
+          room: {
+            room_id: "rm-new-1",
+            name: "Delivery Squad",
+            members: [
+              { member_id: "poteto", profile: "poteto", handle: "poteto", display_name: "Poteto" },
+              { member_id: "pr-bot", profile: "pr-bot", handle: "pr-bot" },
+            ],
+            created_at: 1793978950,
+            updated_at: 1793978950,
+          },
+        },
+        "zotDebian",
+      );
+      expect(GroupRoomSummarySchema.parse(room)).toMatchObject({
+        connectionId: "zotDebian",
+        roomId: "rm-new-1",
+        name: "Delivery Squad",
+        members: ["poteto", "pr-bot"],
+        isRunning: false,
+        unreadCount: 0,
+        waitingCount: 0,
+      });
+
+      expect(() =>
+        parseGroupCreateResult(
+          { room: { room_id: "rm-dead", name: "Old", disbanded_at: 1793978999 } },
+          "zotDebian",
+        ),
+      ).toThrow(HermesProtocolError);
     });
   });
 });

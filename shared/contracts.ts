@@ -399,6 +399,28 @@ export const RPC_SEND_BOT_MESSAGE = defineRpc({
   }),
 });
 
+export const RPC_CREATE_BOT_SESSION = defineRpc({
+  name: "relay.create_bot_session",
+  input: z.object({
+    profile: z.string().trim().min(1),
+    title: z.string().trim().max(120).optional(),
+  }),
+  output: z.object({
+    session: BotSessionSummarySchema,
+  }),
+});
+
+export const RPC_CREATE_GROUP = defineRpc({
+  name: "relay.create_group",
+  input: z.object({
+    name: z.string().trim().min(1).max(120),
+    members: z.array(z.string().trim().min(1)).min(2).max(6),
+  }),
+  output: z.object({
+    room: GroupRoomSummarySchema,
+  }),
+});
+
 export const RPC_SEND_GROUP_MESSAGE = defineRpc({
   name: "relay.send_group_message",
   input: z.object({

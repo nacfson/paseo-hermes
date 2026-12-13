@@ -1788,4 +1788,139 @@ describe("HermesGatewayClient", () => {
       code: "invalid_params",
     });
   });
+
+  it("creates bot sessions via session.create and group rooms via groups.create with strict Hermes params", async () => {
+    const gateway = await createMockGatewayHarness();
+    cleanups.push(() => gateway.close());
+
+    gateway.setRpcHandler((method, params) => {
+      if (method === "session.create") {
+        return {
+          session_id: "live-new-1",
+          stored_session_id: "stored-new-1",
+          message_count: 0,
+          messages: [],
+          info: {
+            title: typeof params.title === "string" ? params.title : null,
+            started_at: 1793978900,
+            last_active_at: 1793978905,
+            running: false,
+          },
+        };
+      }
+      if (method === "groups.create") {
+        return {
+          room: {
+            room_id: String(params.room_id),
+            name: String(params.name),
+            members: params.members,
+            created_at: 1793978910,
+            updated_at: 1793978910,
+          },
+        };
+      }
+      return {};
+    });
+
+    const broker = new FakeBroker({ host: "127.0.0.1", port: gateway.port });
+    const client = new HermesGatewayClient(
+      { connectionId: "zotDebian", mode: "local", sshHost: "" },
+      { createBroker: () => broker },
+    );
+    cleanups.push(() => client.disconnect());
+
+    await client.connect();
+
+    const session = await client.createSession("poteto");
+    expect(session).toMatchObject({
+      connectionId: "zotDebian",
+      profile: "poteto",
+      sessionId: "stored-new-1",
+      title: "New chat",
+      isCanonicalBotChat: false,
+      messageCount: 0,
+    });
+    expect(gateway.rpcCalls.at(-1)).toMatchObject({
+      method: "session.create",
+      params: {
+        profile: "poteto",
+        source: "local",
+        follow_profile_config: true,
+      },
+    });
+    expect(gateway.rpcCalls.at(-1)?.params).not.toHaveProperty("title");
+
+    const titledSession = await client.createSession("poteto", "  Release triage  ");
+    expect(titledSession.title).toBe("Release triage");
+    expect(gateway.rpcCalls.at(-1)?.params).toEqual({
+      profile: "poteto",
+      source: "local",
+      follow_profile_config: true,
+      title: "Release triage",
+    });
+
+    await expect(client.createSession("   ")).rejects.toMatchObject({
+      code: "invalid_params",
+    });
+
+    const room = await client.createGroup({
+      roomId: "room-uuid-1",
+      name: "  Delivery Room  ",
+      members: [
+        { profile: "poteto", displayName: "Poteto" },
+        { profile: "POTETO", displayName: "Duplicate ignored" },
+        { profile: "pr-bot" },
+      ],
+    });
+    expect(room).toMatchObject({
+      connectionId: "zotDebian",
+      roomId: "room-uuid-1",
+      name: "Delivery Room",
+      members: ["poteto", "pr-bot"],
+    });
+    expect(gateway.rpcCalls.at(-1)).toMatchObject({
+      method: "groups.create",
+      params: {
+        room_id: "room-uuid-1",
+        name: "Delivery Room",
+        members: [
+          {
+            member_id: "poteto",
+            profile: "poteto",
+            handle: "poteto",
+            display_name: "Poteto",
+          },
+          {
+            member_id: "pr-bot",
+            profile: "pr-bot",
+            handle: "pr-bot",
+          },
+        ],
+      },
+    });
+
+    await expect(
+      client.createGroup({ name: "Too few", members: [{ profile: "poteto" }] }),
+    ).rejects.toMatchObject({ code: "invalid_params" });
+    await expect(
+      client.createGroup({
+        name: "Reserved",
+        members: [{ profile: "poteto" }, { profile: "all" }],
+      }),
+    ).rejects.toMatchObject({ code: "invalid_params" });
+    await expect(
+      client.createGroup({
+        name: "Too many",
+        members: [
+          { profile: "b1" },
+          { profile: "b2" },
+          { profile: "b3" },
+          { profile: "b4" },
+          { profile: "b5" },
+          { profile: "b6" },
+          { profile: "b7" },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "invalid_params" });
+  });
 });

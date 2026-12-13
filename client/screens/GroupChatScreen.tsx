@@ -13,6 +13,7 @@ import {
   GroupAvatarStack,
 } from "../components/BotAvatar.js";
 import { GroupTimelineFeed } from "../components/ChatTimeline.js";
+import { CreateGroupModal } from "../components/CreateGroupModal.js";
 import { MessengerShell } from "../components/MessengerShell.js";
 import { RelayPane } from "../components/RelayPane.js";
 import {
@@ -60,6 +61,7 @@ export function GroupChatScreen({
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [busyControl, setBusyControl] = useState<"stop" | "continue" | null>(null);
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const logRef = useRef<NativeScrollView>(null);
   const pinnedToBottomRef = useRef(true);
@@ -126,7 +128,9 @@ export function GroupChatScreen({
 
   const cleanRoomName =
     room?.name.trim().replace(/^#+/, "") || resolved.roomId || "Group Chat";
-  const showConnectionPill = snapshot?.connection.kind !== "connected";
+  const isConnected = snapshot?.connection.kind === "connected";
+  const canCreateGroup = isConnected;
+  const showConnectionPill = !isConnected;
   const memberCountLabel = `${members.length} ${members.length === 1 ? "member" : "members"}`;
   const roomSubtitle = room?.topic?.trim()
     ? `${memberCountLabel} · ${room.topic.trim()}`
@@ -265,6 +269,25 @@ export function GroupChatScreen({
             />
           ) : null}
 
+          {!paneVisibility.showSessions ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="New group"
+              disabled={!canCreateGroup}
+              onPress={() => setCreateGroupOpen(true)}
+              style={[
+                styles.headerActionButton,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  opacity: canCreateGroup ? 1 : 0.5,
+                },
+              ]}
+            >
+              <Icon name="Plus" size={14} color={theme.colors.foreground} />
+            </Pressable>
+          ) : null}
+
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Stop"
@@ -372,6 +395,8 @@ export function GroupChatScreen({
             theme={theme}
             compact={layout.compact}
             onCloseCompact={() => setCompactPane("chat")}
+            onOpenCreateGroup={() => setCreateGroupOpen(true)}
+            canCreateGroup={canCreateGroup}
           />
         }
         relayPane={
@@ -434,6 +459,31 @@ export function GroupChatScreen({
               <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
                 No Hermes group rooms found.
               </Text>
+              {canCreateGroup ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Create group"
+                  onPress={() => setCreateGroupOpen(true)}
+                  style={[
+                    styles.emptyCtaButton,
+                    { backgroundColor: theme.colors.accent },
+                  ]}
+                >
+                  <Icon
+                    name="Plus"
+                    size={14}
+                    color={theme.colors.accentForeground}
+                  />
+                  <Text
+                    style={[
+                      styles.emptyCtaText,
+                      { color: theme.colors.accentForeground },
+                    ]}
+                  >
+                    New Group
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : !stream.hasLoaded && !stream.error ? (
             <View style={styles.emptyBox}>
@@ -482,6 +532,19 @@ export function GroupChatScreen({
           theme={theme}
         />
       </MessengerShell>
+
+      <CreateGroupModal
+        open={createGroupOpen}
+        onOpenChange={setCreateGroupOpen}
+        bots={snapshot?.bots ?? []}
+        openScreen={openScreen}
+        theme={theme}
+        onCreated={() => {
+          if (layout.compact) {
+            setCompactPane("chat");
+          }
+        }}
+      />
     </View>
   );
 }
@@ -543,6 +606,14 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
   },
+  headerActionButton: {
+    width: 32,
+    height: 32,
+    borderWidth: 1,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   controlButton: {
     flexDirection: "row",
     alignItems: "center",
@@ -569,10 +640,23 @@ const styles = StyleSheet.create({
     paddingVertical: 28,
     paddingHorizontal: 16,
     alignItems: "center",
+    gap: 12,
   },
   emptyText: {
     fontSize: 13,
     lineHeight: 19,
     textAlign: "center",
+  },
+  emptyCtaButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderRadius: 9,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  emptyCtaText: {
+    fontSize: 13,
+    fontWeight: "600",
   },
 });

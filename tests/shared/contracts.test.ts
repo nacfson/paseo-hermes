@@ -7,6 +7,8 @@ import {
   GroupRoomSummarySchema,
   RELAY_SETTINGS,
   RPC_ANSWER_PASEO_QUESTION,
+  RPC_CREATE_BOT_SESSION,
+  RPC_CREATE_GROUP,
   RPC_DISMISS_ESCALATION,
   RPC_GET_SNAPSHOT,
   RPC_GROUP_CONTROL,
@@ -123,6 +125,8 @@ describe("shared contracts", () => {
     const contracts = [
       RPC_GET_SNAPSHOT,
       RPC_SEND_BOT_MESSAGE,
+      RPC_CREATE_BOT_SESSION,
+      RPC_CREATE_GROUP,
       RPC_SEND_GROUP_MESSAGE,
       RPC_GROUP_CONTROL,
       RPC_RESOLVE_PASEO_PERMISSION,
@@ -218,6 +222,27 @@ describe("shared contracts", () => {
     expect(
       RPC_SEND_GROUP_MESSAGE.input.parse({ roomId: "rm1", text: "@poteto check" }),
     ).toMatchObject({ roomId: "rm1", text: "@poteto check" });
+
+    expect(
+      RPC_CREATE_BOT_SESSION.input.parse({ profile: "  poteto  ", title: "  Debug CI  " }),
+    ).toEqual({ profile: "poteto", title: "Debug CI" });
+    expect(() => RPC_CREATE_BOT_SESSION.input.parse({ profile: "   " })).toThrow();
+
+    expect(
+      RPC_CREATE_GROUP.input.parse({
+        name: "  eng-delivery  ",
+        members: [" poteto ", "pr-bot"],
+      }),
+    ).toEqual({ name: "eng-delivery", members: ["poteto", "pr-bot"] });
+    expect(() =>
+      RPC_CREATE_GROUP.input.parse({ name: "solo", members: ["poteto"] }),
+    ).toThrow();
+    expect(() =>
+      RPC_CREATE_GROUP.input.parse({
+        name: "too-many",
+        members: ["b1", "b2", "b3", "b4", "b5", "b6", "b7"],
+      }),
+    ).toThrow();
   });
 
   it("validates session and group stream events", () => {

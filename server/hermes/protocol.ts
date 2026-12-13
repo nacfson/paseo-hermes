@@ -179,6 +179,23 @@ const RawOpenRequestSchema = z.looseObject({
   params: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
+const RawSessionCreateResultSchema = z.looseObject({
+  session_id: z.string().nullable().optional(),
+  stored_session_id: z.string().nullable().optional(),
+  title: z.string().nullable().optional(),
+  message_count: z.number().nullable().optional(),
+  info: z
+    .looseObject({
+      title: z.string().nullable().optional(),
+      started_at: TimestampSchema,
+      last_active_at: TimestampSchema,
+      running: z.boolean().nullable().optional(),
+      message_count: z.number().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+});
+
 const RawSessionSnapshotSchema = z.looseObject({
   session_id: z.string().nullable().optional(),
   stored_session_id: z.string().nullable().optional(),
@@ -284,6 +301,11 @@ const RawGroupRoomSchema = z.looseObject({
 const RawGroupsEnvelopeSchema = z.union([
   z.array(z.unknown()),
   z.object({ rooms: z.array(z.unknown()) }),
+]);
+
+const RawGroupCreateEnvelopeSchema = z.union([
+  z.object({ room: z.unknown() }),
+  RawGroupRoomSchema,
 ]);
 
 const RawRoomActorSchema = z.looseObject({
@@ -849,6 +871,52 @@ export function parseSessionsList(
   });
 }
 
+/** Parses a `session.create` RPC payload into a newly created `BotSessionSummary`. */
+export function parseSessionCreateResult(
+  raw: unknown,
+  connectionId: string,
+  profile: string,
+  fallbackTitle?: string,
+): BotSessionSummary {
+  const parsed = RawSessionCreateResultSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new HermesProtocolError("Invalid session.create payload");
+  }
+  const data = parsed.data;
+  const sessionId = nonEmpty(data.stored_session_id) ?? nonEmpty(data.session_id);
+  if (!sessionId) {
+    throw new HermesProtocolError("session.create payload is missing session_id");
+  }
+  const title =
+    nonEmpty(data.title) ??
+    nonEmpty(data.info?.title) ??
+    nonEmpty(fallbackTitle) ??
+    "New chat";
+  const updatedAt = toIsoTimestamp(
+    data.info?.last_active_at ?? data.info?.started_at,
+    new Date().toISOString(),
+  );
+  const rawMessageCount = data.message_count ?? data.info?.message_count;
+  const messageCount =
+    typeof rawMessageCount === "number" &&
+    Number.isFinite(rawMessageCount) &&
+    rawMessageCount >= 0
+      ? toNonNegativeInt(rawMessageCount)
+      : 0;
+
+  return {
+    connectionId,
+    profile,
+    sessionId,
+    title,
+    isCanonicalBotChat: false,
+    updatedAt,
+    isRunning: Boolean(data.info?.running ?? false),
+    unreadCount: 0,
+    messageCount,
+  };
+}
+
 /** Parses a `session.resume` / `session.activate` snapshot into transcript messages, running status, and pending prompts. */
 export function parseSessionResumeSnapshot(
   raw: unknown,
@@ -1289,6 +1357,72 @@ export function parseSessionStreamFrame(
   }
 }
 
+function parseGroupRoomRow(
+  raw: unknown,
+  connectionId: string,
+  contextLabel: string,
+): GroupRoomSummary | null {
+  const parsedRoom = RawGroupRoomSchema.safeParse(raw);
+  if (!parsedRoom.success) {
+    throw new HermesProtocolError(`Invalid room row in ${contextLabel} payload`);
+  }
+  const room = parsedRoom.data;
+  if (room.disbanded_at !== null && room.disbanded_at !== undefined) {
+    return null;
+  }
+  const roomId = nonEmpty(room.room_id);
+  if (!roomId) {
+    throw new HermesProtocolError("Room row is missing room_id");
+  }
+
+  const memberSet = new Set<string>();
+  for (const member of room.members ?? []) {
+    if (typeof member === "string") {
+      const clean = nonEmpty(member);
+      if (clean) {
+        memberSet.add(clean);
+      }
+      continue;
+    }
+    const resolved =
+      nonEmpty(member.profile) ??
+      nonEmpty(member.target?.profile) ??
+      nonEmpty(member.member_id) ??
+      nonEmpty(member.handle);
+    if (resolved) {
+      memberSet.add(resolved);
+    }
+  }
+
+  const pendingActionsCount = Array.isArray(room.driver_status?.pending_actions)
+    ? room.driver_status.pending_actions.filter((action) => {
+        const parsedAction = RawPendingActionSchema.safeParse(action);
+        return parsedAction.success && parsedAction.data.kind === "approval";
+      }).length
+    : 0;
+
+  const activeDiscussionEventId =
+    nonEmpty(room.active_discussion_event_id) ?? nonEmpty(room.activeDiscussionEventId);
+  const topic = nonEmpty(room.topic) ?? nonEmpty(room.context?.purpose);
+
+  return {
+    connectionId,
+    roomId,
+    name: nonEmpty(room.name) ?? roomId,
+    members: [...memberSet],
+    isRunning: Boolean(
+      room.driver_status?.working ?? room.working ?? room.is_running ?? room.running ?? false,
+    ),
+    unreadCount: toNonNegativeInt(room.unread_count ?? room.unreadCount ?? 0),
+    waitingCount: toNonNegativeInt(
+      room.waiting_count ?? room.waitingCount ?? pendingActionsCount,
+    ),
+    updatedAt: toIsoTimestamp(room.updated_at ?? room.created_at, EPOCH_ISO),
+    ...(activeDiscussionEventId !== undefined ? { activeDiscussionEventId } : {}),
+    ...(topic !== undefined ? { topic } : {}),
+  };
+}
+
 /** Parses `groups.list` payloads into active `GroupRoomSummary[]` entries sorted by `updatedAt` descending. */
 export function parseGroupsList(raw: unknown, connectionId: string): GroupRoomSummary[] {
   const envelope = RawGroupsEnvelopeSchema.safeParse(raw);
@@ -1299,68 +1433,27 @@ export function parseGroupsList(raw: unknown, connectionId: string): GroupRoomSu
 
   const groups: GroupRoomSummary[] = [];
   for (const item of rows) {
-    const parsedRoom = RawGroupRoomSchema.safeParse(item);
-    if (!parsedRoom.success) {
-      throw new HermesProtocolError("Invalid room row in groups.list payload");
+    const parsed = parseGroupRoomRow(item, connectionId, "groups.list");
+    if (parsed) {
+      groups.push(parsed);
     }
-    const room = parsedRoom.data;
-    if (room.disbanded_at !== null && room.disbanded_at !== undefined) {
-      continue;
-    }
-    const roomId = nonEmpty(room.room_id);
-    if (!roomId) {
-      throw new HermesProtocolError("Room row is missing room_id");
-    }
-
-    const memberSet = new Set<string>();
-    for (const member of room.members ?? []) {
-      if (typeof member === "string") {
-        const clean = nonEmpty(member);
-        if (clean) {
-          memberSet.add(clean);
-        }
-        continue;
-      }
-      const resolved =
-        nonEmpty(member.profile) ??
-        nonEmpty(member.target?.profile) ??
-        nonEmpty(member.member_id) ??
-        nonEmpty(member.handle);
-      if (resolved) {
-        memberSet.add(resolved);
-      }
-    }
-
-    const pendingActionsCount = Array.isArray(room.driver_status?.pending_actions)
-      ? room.driver_status.pending_actions.filter((action) => {
-          const parsedAction = RawPendingActionSchema.safeParse(action);
-          return parsedAction.success && parsedAction.data.kind === "approval";
-        }).length
-      : 0;
-
-    const activeDiscussionEventId =
-      nonEmpty(room.active_discussion_event_id) ?? nonEmpty(room.activeDiscussionEventId);
-    const topic = nonEmpty(room.topic) ?? nonEmpty(room.context?.purpose);
-
-    groups.push({
-      connectionId,
-      roomId,
-      name: nonEmpty(room.name) ?? roomId,
-      members: [...memberSet],
-      isRunning: Boolean(
-        room.driver_status?.working ?? room.working ?? room.is_running ?? room.running ?? false,
-      ),
-      unreadCount: toNonNegativeInt(room.unread_count ?? room.unreadCount ?? 0),
-      waitingCount: toNonNegativeInt(
-        room.waiting_count ?? room.waitingCount ?? pendingActionsCount,
-      ),
-      updatedAt: toIsoTimestamp(room.updated_at ?? room.created_at, EPOCH_ISO),
-      ...(activeDiscussionEventId !== undefined ? { activeDiscussionEventId } : {}),
-      ...(topic !== undefined ? { topic } : {}),
-    });
   }
 
   return groups.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+}
+
+/** Parses a `groups.create` RPC payload into the newly created `GroupRoomSummary`. */
+export function parseGroupCreateResult(raw: unknown, connectionId: string): GroupRoomSummary {
+  const envelope = RawGroupCreateEnvelopeSchema.safeParse(raw);
+  if (!envelope.success) {
+    throw new HermesProtocolError("Invalid groups.create payload");
+  }
+  const roomRow = "room" in envelope.data ? envelope.data.room : envelope.data;
+  const parsed = parseGroupRoomRow(roomRow, connectionId, "groups.create");
+  if (!parsed) {
+    throw new HermesProtocolError("groups.create returned a disbanded room");
+  }
+  return parsed;
 }
 
 function isFenceCloseLine(line: string, fenceChar: "`" | "~", minLen: number): boolean {
