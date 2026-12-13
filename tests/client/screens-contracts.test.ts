@@ -1,9 +1,13 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import type { TextInputKeyPressEvent } from "react-native";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS } from "../../shared/contracts.js";
 import type { BotEntry, GroupRoomSummary, RelaySnapshot } from "../../shared/types.js";
 
 vi.mock("react-native", () => ({
+  Image: () => null,
   Platform: { OS: "web" },
   Pressable: () => null,
   StyleSheet: {
@@ -28,6 +32,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   AgentChat: () => null,
+  Icon: () => null,
   Markdown: () => null,
   ScrollView: () => null,
   SettingsAction: () => null,
@@ -1021,5 +1026,219 @@ describe("ui prefs store and messenger pane visibility", () => {
       showChat: true,
       showWorkers: true,
     });
+  });
+});
+
+describe("MessengerShell and floating composer contracts", () => {
+  it("renders 3-zone wide layout and keeps center chat mounted with display:none across compact drawers", async () => {
+    const { isValidElement } = await import("react");
+    const { MessengerShell } = await import("../../client/components/MessengerShell.js");
+
+    function flattenStyle(style: unknown): Record<string, unknown> {
+      if (Array.isArray(style)) {
+        return Object.assign({}, ...style.map(flattenStyle));
+      }
+      if (style && typeof style === "object") {
+        return { ...style };
+      }
+      return {};
+    }
+
+    function containsValue(node: unknown, target: string): boolean {
+      if (node === target) {
+        return true;
+      }
+      if (Array.isArray(node)) {
+        return node.some((item) => containsValue(item, target));
+      }
+      if (isValidElement<{ children?: unknown }>(node)) {
+        return containsValue(node.props.children, target);
+      }
+      return false;
+    }
+
+    function findElementWithChild(
+      node: unknown,
+      target: string,
+    ): { readonly style?: unknown; readonly accessibilityElementsHidden?: boolean } | null {
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findElementWithChild(item, target);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      if (!isValidElement<{ children?: unknown; style?: unknown; accessibilityElementsHidden?: boolean }>(node)) {
+        return null;
+      }
+      const directChildren = node.props.children;
+      if (
+        directChildren === target ||
+        (Array.isArray(directChildren) && directChildren.includes(target))
+      ) {
+        return node.props;
+      }
+      return findElementWithChild(directChildren, target);
+    }
+
+    const wideTree = MessengerShell({
+      compact: false,
+      sessionsRailVisibleWide: true,
+      workersDrawerOpenWide: false,
+      compactPane: "workers",
+      sessionsRail: "SESSIONS_RAIL",
+      relayPane: "WORKERS_PANE",
+      children: "CHAT_CENTER",
+    });
+
+    expect(containsValue(wideTree, "SESSIONS_RAIL")).toBe(true);
+    expect(containsValue(wideTree, "CHAT_CENTER")).toBe(true);
+    expect(containsValue(wideTree, "WORKERS_PANE")).toBe(false);
+
+    const compactSessionsTree = MessengerShell({
+      compact: true,
+      sessionsRailVisibleWide: false,
+      workersDrawerOpenWide: false,
+      compactPane: "sessions",
+      sessionsRail: "SESSIONS_RAIL",
+      relayPane: "WORKERS_PANE",
+      children: "CHAT_CENTER",
+    });
+
+    expect(containsValue(compactSessionsTree, "SESSIONS_RAIL")).toBe(true);
+    expect(containsValue(compactSessionsTree, "CHAT_CENTER")).toBe(true);
+    expect(containsValue(compactSessionsTree, "WORKERS_PANE")).toBe(false);
+    const sessionsHiddenChat = findElementWithChild(compactSessionsTree, "CHAT_CENTER");
+    expect(flattenStyle(sessionsHiddenChat?.style).display).toBe("none");
+    expect(sessionsHiddenChat?.accessibilityElementsHidden).toBe(true);
+
+    const compactWorkersTree = MessengerShell({
+      compact: true,
+      sessionsRailVisibleWide: true,
+      workersDrawerOpenWide: false,
+      compactPane: "workers",
+      sessionsRail: "SESSIONS_RAIL",
+      relayPane: "WORKERS_PANE",
+      children: "CHAT_CENTER",
+    });
+
+    expect(containsValue(compactWorkersTree, "SESSIONS_RAIL")).toBe(false);
+    expect(containsValue(compactWorkersTree, "CHAT_CENTER")).toBe(true);
+    expect(containsValue(compactWorkersTree, "WORKERS_PANE")).toBe(true);
+    const workersHiddenChat = findElementWithChild(compactWorkersTree, "CHAT_CENTER");
+    expect(flattenStyle(workersHiddenChat?.style).display).toBe("none");
+  });
+
+  it("submits on desktop unmodified Enter only and triggers onKeyPress send without inserting newline", async () => {
+    const { isValidElement } = await import("react");
+    const {
+      ChatComposer,
+      shouldSubmitComposerKeyPress,
+    } = await import("../../client/components/ScreenChrome.js");
+
+    function makeKeyEvent(
+      fields: Record<string, unknown>,
+      preventDefault = vi.fn(),
+    ): TextInputKeyPressEvent {
+      return {
+        nativeEvent: fields,
+        preventDefault,
+      } as unknown as TextInputKeyPressEvent;
+    }
+
+    expect(shouldSubmitComposerKeyPress(makeKeyEvent({ key: "Enter" }), "web")).toBe(true);
+    expect(shouldSubmitComposerKeyPress(makeKeyEvent({ key: "Enter", shiftKey: false }), "macos")).toBe(true);
+    expect(shouldSubmitComposerKeyPress(makeKeyEvent({ key: "Enter", shiftKey: true }), "web")).toBe(false);
+    expect(shouldSubmitComposerKeyPress(makeKeyEvent({ key: "Enter", altKey: true }), "web")).toBe(false);
+    expect(shouldSubmitComposerKeyPress(makeKeyEvent({ key: "Enter", isComposing: true }), "web")).toBe(false);
+    expect(shouldSubmitComposerKeyPress(makeKeyEvent({ key: "a" }), "web")).toBe(false);
+    expect(shouldSubmitComposerKeyPress(makeKeyEvent({ key: "Enter" }), "ios")).toBe(false);
+    expect(shouldSubmitComposerKeyPress(makeKeyEvent({ key: "Enter" }), "android")).toBe(false);
+
+    const onSend = vi.fn();
+    const theme = {
+      colors: {
+        surface0: "#101216",
+        surface1: "#181b21",
+        surface2: "#22262e",
+        border: "#2d323d",
+        foreground: "#f5f7fa",
+        foregroundMuted: "#9aa3b2",
+        accent: "#3b82f6",
+        accentForeground: "#ffffff",
+        statusSuccess: "#22c55e",
+        statusWarning: "#f59e0b",
+        statusDanger: "#ef4444",
+      },
+    };
+
+    const composerTree = ChatComposer({
+      handles: ["poteto"],
+      draft: "Hello",
+      onChangeDraft: () => undefined,
+      onInsertMention: () => undefined,
+      onSend,
+      placeholder: "Message...",
+      disabled: false,
+      sending: false,
+      errorText: null,
+      compact: false,
+      theme,
+    });
+
+    function findOnKeyPress(
+      node: unknown,
+    ): ((event: TextInputKeyPressEvent) => unknown) | null {
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findOnKeyPress(item);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      if (!isValidElement<{ children?: unknown; onKeyPress?: (event: TextInputKeyPressEvent) => unknown }>(node)) {
+        return null;
+      }
+      if (typeof node.props.onKeyPress === "function") {
+        return node.props.onKeyPress;
+      }
+      return findOnKeyPress(node.props.children);
+    }
+
+    const onKeyPress = findOnKeyPress(composerTree);
+    expect(onKeyPress).not.toBeNull();
+
+    const preventShift = vi.fn();
+    onKeyPress?.(makeKeyEvent({ key: "Enter", shiftKey: true }, preventShift));
+    expect(preventShift).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+
+    const preventEnter = vi.fn();
+    onKeyPress?.(makeKeyEvent({ key: "Enter", shiftKey: false }, preventEnter));
+    expect(preventEnter).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes Paseo client DOM/HTML audit across all Task 6 client files", () => {
+    const auditPattern =
+      /document\.|window\.|localStorage|navigator\.|<(div|span|p|a|button|input|textarea|select|option|form|label|img|svg|path|canvas|video|audio|ul|ol|li|h[1-6]|table|thead|tbody|tr|td|th|section|article|header|footer|main|nav|aside|pre|code|strong|em|br|hr)[ />]|<\/[a-z]+>|className=|onClick=/;
+
+    const files = [
+      "client/components/SessionsSidebarRail.tsx",
+      "client/components/ChatTimeline.tsx",
+      "client/components/MessengerShell.tsx",
+      "client/components/ScreenChrome.tsx",
+      "client/screens/BotChatScreen.tsx",
+      "client/screens/GroupChatScreen.tsx",
+      "client/screens/NeedsYouScreen.tsx",
+      "client/components/RelayPane.tsx",
+    ];
+
+    for (const relPath of files) {
+      const content = readFileSync(resolve(process.cwd(), relPath), "utf8");
+      expect(content, `${relPath} failed Paseo client DOM/HTML audit`).not.toMatch(
+        auditPattern,
+      );
+    }
   });
 });

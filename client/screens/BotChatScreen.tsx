@@ -1,226 +1,51 @@
-import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
-import { Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import {
-  Pressable,
   type ScrollView as NativeScrollView,
   StyleSheet,
   Text,
   View,
 } from "react-native";
-import type { ChatMessage } from "../../shared/types.js";
-import { DecisionCard } from "../components/DecisionCards.js";
+import {
+  type AvatarStatusTone,
+  BotAvatar,
+  buildBotsByProfileMap,
+} from "../components/BotAvatar.js";
+import { BotTimelineFeed } from "../components/ChatTimeline.js";
+import { MessengerShell } from "../components/MessengerShell.js";
 import { RelayPane } from "../components/RelayPane.js";
 import {
   ChatComposer,
   ConnectionPill,
   ErrorBanner,
-  RelaySplitLayout,
-  RelayToggleButton,
+  SidebarToggleButton,
   updatePinnedScrollState,
+  WorkersToggleButton,
 } from "../components/ScreenChrome.js";
+import { SessionsSidebarRail } from "../components/SessionsSidebarRail.js";
 import { useBotSessionStream, useRelaySnapshot } from "../hooks/useRelayState.js";
 import { filterWorkersForScope } from "../models/relay-view-models.js";
 import {
   appendMentionToDraft,
   type BotSessionManualSelection,
   buildBotMentionChips,
+  formatSessionDisplayTitle,
   resolveBotScreenSelection,
+  selectInlineDecisionsForScope,
 } from "../models/screen-view-models.js";
+import {
+  type CompactPane,
+  resolveMessengerPaneVisibility,
+  uiPrefsStore,
+  useUiPrefs,
+} from "../models/ui-prefs-store.js";
 
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function toolStatusColor(
-  status: Extract<ChatMessage, { kind: "tool" }>["status"],
-  theme: PluginTheme,
-): string {
-  switch (status) {
-    case "running":
-      return theme.colors.accent;
-    case "completed":
-      return theme.colors.statusSuccess;
-    case "failed":
-      return theme.colors.statusDanger;
-    default: {
-      const _exhaustive: never = status;
-      return _exhaustive;
-    }
-  }
-}
-
-function BotMessageRow({
-  message,
-  profile,
-  theme,
-}: {
-  readonly message: ChatMessage;
-  readonly profile: string;
-  readonly theme: PluginTheme;
-}) {
-  switch (message.kind) {
-    case "user":
-      return (
-        <View
-          style={[
-            styles.messageCard,
-            styles.userCard,
-            {
-              backgroundColor: theme.colors.surface2,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          <Text style={[styles.senderLabel, { color: theme.colors.foregroundMuted }]}>
-            {message.senderLabel?.trim() || "You"}
-          </Text>
-          <Markdown>{message.text}</Markdown>
-        </View>
-      );
-
-    case "assistant":
-      return (
-        <View
-          style={[
-            styles.messageCard,
-            {
-              backgroundColor: theme.colors.surface1,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          <View style={styles.messageHeaderRow}>
-            <Text style={[styles.senderLabel, { color: theme.colors.accent }]}>
-              @{profile}
-            </Text>
-            {message.streaming ? (
-              <Text style={[styles.streamingLabel, { color: theme.colors.accent }]}>
-                Streaming...
-              </Text>
-            ) : null}
-          </View>
-          <Markdown>{message.text}</Markdown>
-        </View>
-      );
-
-    case "handoff":
-      return (
-        <View
-          style={[
-            styles.bannerCard,
-            {
-              backgroundColor: theme.colors.surface1,
-              borderColor: theme.colors.accent,
-            },
-          ]}
-        >
-          <View style={styles.messageHeaderRow}>
-            <View
-              style={[
-                styles.kindPill,
-                {
-                  backgroundColor: theme.colors.surface2,
-                  borderColor: theme.colors.accent,
-                },
-              ]}
-            >
-              <Text style={[styles.kindPillText, { color: theme.colors.accent }]}>
-                Bot Handoff · @{message.fromBot}
-              </Text>
-            </View>
-          </View>
-          <Markdown>{message.text}</Markdown>
-        </View>
-      );
-
-    case "relay_sync":
-      return (
-        <View
-          style={[
-            styles.bannerCard,
-            {
-              backgroundColor: theme.colors.surface1,
-              borderColor: theme.colors.statusSuccess,
-            },
-          ]}
-        >
-          <View style={styles.messageHeaderRow}>
-            <View
-              style={[
-                styles.kindPill,
-                {
-                  backgroundColor: theme.colors.surface2,
-                  borderColor: theme.colors.statusSuccess,
-                },
-              ]}
-            >
-              <Text
-                style={[styles.kindPillText, { color: theme.colors.statusSuccess }]}
-              >
-                {message.agentId
-                  ? `Paseo Relay Sync · ${message.agentId}`
-                  : "Paseo Relay Sync"}
-              </Text>
-            </View>
-          </View>
-          <Markdown>{message.text}</Markdown>
-        </View>
-      );
-
-    case "system":
-      return (
-        <View
-          style={[
-            styles.systemCard,
-            {
-              backgroundColor: theme.colors.surface1,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          <Markdown>{message.text}</Markdown>
-        </View>
-      );
-
-    case "tool": {
-      const badgeColor = toolStatusColor(message.status, theme);
-      return (
-        <View
-          style={[
-            styles.toolCard,
-            {
-              backgroundColor: theme.colors.surface1,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          <View style={styles.messageHeaderRow}>
-            <Text style={[styles.toolName, { color: theme.colors.foreground }]}>
-              {message.toolName}
-            </Text>
-            <Text style={[styles.toolStatus, { color: badgeColor }]}>
-              {message.status}
-            </Text>
-          </View>
-          {message.summary.trim().length > 0 ? (
-            <Text style={[styles.toolSummary, { color: theme.colors.foregroundMuted }]}>
-              {message.summary}
-            </Text>
-          ) : null}
-        </View>
-      );
-    }
-
-    default: {
-      const _exhaustive: never = message;
-      return _exhaustive;
-    }
-  }
-}
-
-/** Full-screen Bot Chat surface with session picker, streaming Markdown, `@mention` composer, and Paseo Relay. */
+/** Full-screen Bot Chat messenger surface with collapsible sessions rail, timeline, floating composer, and Workers drawer. */
 export function BotChatScreen({
   host,
   theme,
@@ -232,7 +57,8 @@ export function BotChatScreen({
   const toast = useToast();
   const { snapshot, status: snapshotStatus, error: snapshotError, refresh } =
     useRelaySnapshot(host.id);
-  const [relayVisible, setRelayVisible] = useState(!layout.compact);
+  const prefs = useUiPrefs();
+  const [compactPane, setCompactPane] = useState<CompactPane>("chat");
   const [manualSelection, setManualSelection] =
     useState<BotSessionManualSelection | null>(null);
   const [draft, setDraft] = useState("");
@@ -248,6 +74,7 @@ export function BotChatScreen({
     setManualSelection(null);
     setDraft("");
     setSendError(null);
+    setCompactPane("chat");
     pinnedToBottomRef.current = true;
   }, [requestedProfile, requestedSessionId]);
 
@@ -263,6 +90,7 @@ export function BotChatScreen({
     selection.activeSessionId,
     snapshot?.connection,
   );
+  const botsByProfile = buildBotsByProfileMap(snapshot?.bots);
   const linkedWorkers =
     snapshot && selection.profile
       ? filterWorkersForScope(snapshot, { kind: "bot", profile: selection.profile })
@@ -271,14 +99,27 @@ export function BotChatScreen({
     (sum, worker) => sum + worker.pendingCount,
     0,
   );
+  const inlineDecisions = selection.profile
+    ? selectInlineDecisionsForScope(snapshot, {
+        kind: "bot",
+        profile: selection.profile,
+      })
+    : [];
   const mentionHandles = buildBotMentionChips(
     snapshot?.bots ?? [],
     selection.profile,
   );
 
+  const paneVisibility = resolveMessengerPaneVisibility({
+    compact: layout.compact,
+    sessionsRailVisibleWide: prefs.sessionsRailVisibleWide,
+    workersDrawerOpenWide: prefs.workersDrawerOpenWide,
+    compactPane,
+  });
+  const chatHidden = !paneVisibility.showChat;
+
   const lastMessage = stream.messages[stream.messages.length - 1];
-  const scrollSignal = `${selection.profile}:${selection.activeSessionId ?? ""}:${stream.messages.length}:${lastMessage?.kind === "assistant" ? lastMessage.text.length : 0}:${stream.pendingPrompts.length}`;
-  const chatHidden = layout.compact && relayVisible;
+  const scrollSignal = `${selection.profile}:${selection.activeSessionId ?? ""}:${stream.messages.length}:${lastMessage?.kind === "assistant" ? lastMessage.text.length : 0}:${stream.pendingPrompts.length}:${inlineDecisions.length}`;
 
   useEffect(() => {
     if (!chatHidden && pinnedToBottomRef.current) {
@@ -289,6 +130,45 @@ export function BotChatScreen({
   const isRunning = stream.isRunning || (selection.bot?.isRunning ?? false);
   const botTitle = selection.bot?.title.trim() || selection.profile || "Bot Chat";
   const connectionHostLabel = selection.bot?.connectionId || "Hermes";
+  const showConnectionPill = snapshot?.connection.kind !== "connected";
+  const activeSession = selection.activeSessionId
+    ? (selection.sessions.find(
+        (candidate) => candidate.sessionId === selection.activeSessionId,
+      ) ?? null)
+    : null;
+  const sessionSubtitle = activeSession
+    ? formatSessionDisplayTitle(activeSession)
+    : selection.activeSessionId
+      ? selection.activeSessionId
+      : "No active session";
+
+  const avatarStatusTone: AvatarStatusTone | undefined = !selection.bot
+    ? undefined
+    : !selection.bot.served
+      ? "offline"
+      : selection.bot.waitingCount > 0 ||
+          stream.pendingPrompts.length > 0 ||
+          inlineDecisions.length > 0
+        ? "waiting"
+        : isRunning
+          ? "running"
+          : "online";
+
+  function handleToggleSessions() {
+    if (layout.compact) {
+      setCompactPane((prev) => (prev === "sessions" ? "chat" : "sessions"));
+    } else {
+      uiPrefsStore.toggleSessionsRailWide();
+    }
+  }
+
+  function handleToggleWorkers() {
+    if (layout.compact) {
+      setCompactPane((prev) => (prev === "workers" ? "chat" : "workers"));
+    } else {
+      uiPrefsStore.toggleWorkersDrawerWide();
+    }
+  }
 
   async function handleSend() {
     const clean = draft.trim();
@@ -310,6 +190,11 @@ export function BotChatScreen({
     }
   }
 
+  const hasTimelineContent =
+    stream.messages.length > 0 ||
+    stream.pendingPrompts.length > 0 ||
+    inlineDecisions.length > 0;
+
   return (
     <View style={[styles.screen, { backgroundColor: theme.colors.surface0 }]}>
       <View
@@ -321,141 +206,129 @@ export function BotChatScreen({
           },
         ]}
       >
-        <View style={styles.headerTopRow}>
-          <View style={styles.identityGroup}>
-            <Text style={[styles.headerTitle, { color: theme.colors.foreground }]} numberOfLines={1}>
-              {botTitle}
-            </Text>
-            {selection.profile ? (
-              <Text style={[styles.profileHandle, { color: theme.colors.accent }]}>
-                @{selection.profile}
+        <View style={styles.headerLeft}>
+          <SidebarToggleButton
+            open={paneVisibility.showSessions}
+            onToggle={handleToggleSessions}
+            theme={theme}
+          />
+
+          <BotAvatar
+            profile={selection.profile || "bot"}
+            title={botTitle}
+            avatarDataUrl={selection.bot?.avatarDataUrl}
+            size={32}
+            statusTone={avatarStatusTone}
+            statusBorderColor={theme.colors.surface1}
+            theme={theme}
+          />
+
+          <View style={styles.identityBlock}>
+            <View style={styles.identityTopRow}>
+              <Text
+                style={[styles.headerTitle, { color: theme.colors.foreground }]}
+                numberOfLines={1}
+              >
+                {botTitle}
               </Text>
-            ) : null}
-            {isRunning ? (
-              <View
-                style={[
-                  styles.statusChip,
-                  {
-                    backgroundColor: theme.colors.surface2,
-                    borderColor: theme.colors.accent,
-                  },
-                ]}
-              >
-                <Text style={[styles.statusChipText, { color: theme.colors.accent }]}>
-                  Running
-                </Text>
-              </View>
-            ) : null}
-            {selection.bot && !selection.bot.served ? (
-              <View
-                style={[
-                  styles.statusChip,
-                  {
-                    backgroundColor: theme.colors.surface2,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
+              {selection.profile ? (
                 <Text
+                  style={[styles.profileHandle, { color: theme.colors.accent }]}
+                  numberOfLines={1}
+                >
+                  @{selection.profile}
+                </Text>
+              ) : null}
+              {isRunning ? (
+                <View
                   style={[
-                    styles.statusChipText,
-                    { color: theme.colors.foregroundMuted },
+                    styles.statusChip,
+                    {
+                      backgroundColor: theme.colors.surface2,
+                      borderColor: theme.colors.accent,
+                    },
                   ]}
                 >
-                  Offline
-                </Text>
-              </View>
-            ) : null}
-          </View>
-
-          <View style={styles.headerActions}>
-            <ConnectionPill
-              status={snapshot?.connection}
-              hostLabel={connectionHostLabel}
-              theme={theme}
-            />
-            <RelayToggleButton
-              relayVisible={relayVisible}
-              pendingCount={pendingWorkerCount}
-              onToggle={() => setRelayVisible((prev) => !prev)}
-              theme={theme}
-            />
-          </View>
-        </View>
-
-        {selection.sessions.length > 0 ? (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={styles.sessionPickerScroll}
-            contentContainerStyle={styles.sessionPickerRow}
-          >
-            {selection.sessions.map((session) => {
-              const selected = session.sessionId === selection.activeSessionId;
-              const label = session.isCanonicalBotChat
-                ? "Bot Chat"
-                : session.title.trim() || session.sessionId;
-              return (
-                <Pressable
-                  key={session.sessionId}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected }}
-                  onPress={() => {
-                    pinnedToBottomRef.current = true;
-                    setManualSelection({
-                      profile: selection.profile,
-                      sessionId: session.sessionId,
-                    });
-                  }}
+                  <Text style={[styles.statusChipText, { color: theme.colors.accent }]}>
+                    Running
+                  </Text>
+                </View>
+              ) : null}
+              {selection.bot && !selection.bot.served ? (
+                <View
                   style={[
-                    styles.sessionChip,
+                    styles.statusChip,
                     {
-                      backgroundColor: selected
-                        ? theme.colors.accent
-                        : theme.colors.surface2,
-                      borderColor: selected
-                        ? theme.colors.accent
-                        : theme.colors.border,
+                      backgroundColor: theme.colors.surface2,
+                      borderColor: theme.colors.border,
                     },
                   ]}
                 >
                   <Text
                     style={[
-                      styles.sessionChipText,
-                      {
-                        color: selected
-                          ? theme.colors.accentForeground
-                          : theme.colors.foreground,
-                      },
+                      styles.statusChipText,
+                      { color: theme.colors.foregroundMuted },
                     ]}
-                    numberOfLines={1}
                   >
-                    {label}
+                    Offline
                   </Text>
-                  {session.unreadCount > 0 ? (
-                    <Text
-                      style={[
-                        styles.sessionMetaText,
-                        {
-                          color: selected
-                            ? theme.colors.accentForeground
-                            : theme.colors.statusWarning,
-                        },
-                      ]}
-                    >
-                      {session.unreadCount}
-                    </Text>
-                  ) : null}
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        ) : null}
+                </View>
+              ) : null}
+            </View>
+            <Text
+              style={[styles.sessionSubtitle, { color: theme.colors.foregroundMuted }]}
+              numberOfLines={1}
+            >
+              {sessionSubtitle}
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.headerActions}>
+          {showConnectionPill ? (
+            <ConnectionPill
+              status={snapshot?.connection}
+              hostLabel={connectionHostLabel}
+              theme={theme}
+            />
+          ) : null}
+          <WorkersToggleButton
+            open={paneVisibility.showWorkers}
+            workerCount={linkedWorkers.length}
+            pendingCount={pendingWorkerCount}
+            onToggle={handleToggleWorkers}
+            theme={theme}
+          />
+        </View>
       </View>
 
-      <RelaySplitLayout
+      <MessengerShell
         compact={layout.compact}
-        relayVisible={relayVisible}
+        sessionsRailVisibleWide={prefs.sessionsRailVisibleWide}
+        workersDrawerOpenWide={prefs.workersDrawerOpenWide}
+        compactPane={compactPane}
+        sessionsRail={
+          <SessionsSidebarRail
+            snapshot={snapshot}
+            mode={{
+              kind: "bot",
+              profile: selection.profile,
+              sessions: selection.sessions,
+              activeSessionId: selection.activeSessionId,
+              onSelectSession: (sessionId) => {
+                pinnedToBottomRef.current = true;
+                setManualSelection({
+                  profile: selection.profile,
+                  sessionId,
+                });
+              },
+            }}
+            openScreen={openScreen}
+            theme={theme}
+            compact={layout.compact}
+            onCloseCompact={() => setCompactPane("chat")}
+          />
+        }
         relayPane={
           <RelayPane
             snapshot={snapshot}
@@ -465,7 +338,13 @@ export function BotChatScreen({
             compact={layout.compact}
             navigation={navigation}
             openScreen={openScreen}
-            onClose={layout.compact ? () => setRelayVisible(false) : undefined}
+            onClose={() => {
+              if (layout.compact) {
+                setCompactPane("chat");
+              } else {
+                uiPrefsStore.setWorkersDrawerWide(false);
+              }
+            }}
           />
         }
       >
@@ -476,7 +355,7 @@ export function BotChatScreen({
           style={styles.transcriptScroll}
           contentContainerStyle={[
             styles.transcriptContent,
-            { padding: layout.compact ? 12 : 16 },
+            { padding: layout.compact ? 12 : 20 },
           ]}
         >
           {snapshotError ? (
@@ -535,40 +414,31 @@ export function BotChatScreen({
                 Loading session transcript...
               </Text>
             </View>
-          ) : stream.messages.length === 0 ? (
+          ) : !hasTimelineContent ? (
             <View style={styles.emptyBox}>
               <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
                 No messages in this session yet. Send a prompt below to begin.
               </Text>
             </View>
           ) : (
-            stream.messages.map((message) => (
-              <BotMessageRow
-                key={message.id}
-                message={message}
-                profile={selection.profile}
-                theme={theme}
-              />
-            ))
+            <BotTimelineFeed
+              targetKey={`${selection.profile}:${selection.activeSessionId ?? ""}`}
+              profile={selection.profile}
+              bot={selection.bot}
+              botsByProfile={botsByProfile}
+              messages={stream.messages}
+              pendingPrompts={stream.pendingPrompts}
+              inlineDecisions={inlineDecisions}
+              openScreen={openScreen}
+              compact={layout.compact}
+              theme={theme}
+            />
           )}
-
-          {stream.pendingPrompts.length > 0 ? (
-            <View style={styles.pendingPromptsSection}>
-              {stream.pendingPrompts.map((prompt) => (
-                <DecisionCard
-                  key={prompt.id}
-                  item={prompt}
-                  theme={theme}
-                  compact={layout.compact}
-                  showNavigation={false}
-                />
-              ))}
-            </View>
-          ) : null}
         </ScrollView>
 
         <ChatComposer
           handles={mentionHandles}
+          botsByProfile={botsByProfile}
           draft={draft}
           onChangeDraft={setDraft}
           onInsertMention={(handle) =>
@@ -588,7 +458,7 @@ export function BotChatScreen({
           compact={layout.compact}
           theme={theme}
         />
-      </RelaySplitLayout>
+      </MessengerShell>
     </View>
   );
 }
@@ -599,32 +469,45 @@ const styles = StyleSheet.create({
     minHeight: 0,
   },
   header: {
-    borderBottomWidth: 1,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    gap: 8,
-  },
-  headerTopRow: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    gap: 10,
+    borderBottomWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
   },
-  identityGroup: {
+  headerLeft: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  identityBlock: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
+  },
+  identityTopRow: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
-    gap: 8,
-    flexShrink: 1,
+    gap: 7,
   },
   headerTitle: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: "600",
+    flexShrink: 1,
   },
   profileHandle: {
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: "600",
+  },
+  sessionSubtitle: {
+    fontSize: 12,
+    lineHeight: 16,
   },
   statusChip: {
     borderWidth: 1,
@@ -642,104 +525,16 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
   },
-  sessionPickerScroll: {
-    flexGrow: 0,
-  },
-  sessionPickerRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  sessionChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    borderWidth: 1,
-    borderRadius: 7,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    maxWidth: 220,
-  },
-  sessionChipText: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  sessionMetaText: {
-    fontSize: 11,
-    fontWeight: "700",
-  },
   transcriptScroll: {
     flex: 1,
   },
   transcriptContent: {
     gap: 10,
-  },
-  messageCard: {
-    borderWidth: 1,
-    borderRadius: 10,
-    padding: 12,
-    gap: 6,
-  },
-  userCard: {
-    marginLeft: 24,
-  },
-  bannerCard: {
-    borderWidth: 1,
-    borderLeftWidth: 3,
-    borderRadius: 10,
-    padding: 12,
-    gap: 6,
-  },
-  systemCard: {
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  toolCard: {
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    gap: 4,
-  },
-  messageHeaderRow: {
-    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  senderLabel: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  streamingLabel: {
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  kindPill: {
-    borderWidth: 1,
-    borderRadius: 6,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-  },
-  kindPillText: {
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  toolName: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  toolStatus: {
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  toolSummary: {
-    fontSize: 12,
-    lineHeight: 17,
   },
   noticeBox: {
+    width: "100%",
+    maxWidth: 780,
     borderWidth: 1,
     borderRadius: 8,
     padding: 10,
@@ -749,6 +544,8 @@ const styles = StyleSheet.create({
     lineHeight: 18,
   },
   emptyBox: {
+    width: "100%",
+    maxWidth: 780,
     paddingVertical: 28,
     paddingHorizontal: 16,
     alignItems: "center",
@@ -757,9 +554,5 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 19,
     textAlign: "center",
-  },
-  pendingPromptsSection: {
-    gap: 8,
-    marginTop: 4,
   },
 });

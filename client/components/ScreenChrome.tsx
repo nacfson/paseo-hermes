@@ -1,16 +1,45 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
 import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
+  type TextInputKeyPressEvent,
   View,
 } from "react-native";
-import type { ConnectionStatus } from "../../shared/types.js";
+import type { BotEntry, ConnectionStatus } from "../../shared/types.js";
 import { describeConnectionStatus } from "../models/screen-view-models.js";
+import { BotAvatar } from "./BotAvatar.js";
+
+interface DesktopKeyEventFields {
+  readonly key?: string;
+  readonly shiftKey?: boolean;
+  readonly altKey?: boolean;
+  readonly isComposing?: boolean;
+}
+
+/** Returns true when a desktop/web key press is an unmodified Enter that should submit the draft. */
+export function shouldSubmitComposerKeyPress(
+  event: TextInputKeyPressEvent,
+  platformOs: string = Platform.OS,
+): boolean {
+  if (platformOs === "ios" || platformOs === "android") {
+    return false;
+  }
+  const fields: DesktopKeyEventFields = event.nativeEvent;
+  if (fields.key !== "Enter") {
+    return false;
+  }
+  return (
+    fields.shiftKey !== true &&
+    fields.altKey !== true &&
+    fields.isComposing !== true
+  );
+}
 
 function toneColor(
   tone: "success" | "warning" | "danger" | "muted",
@@ -60,6 +89,121 @@ export function ConnectionPill({
         {hostLabel ? `${hostLabel} · ${info.label}` : info.label}
       </Text>
     </View>
+  );
+}
+
+/** Header button toggling the collapsible in-screen Chat Sessions / Group Rooms rail. */
+export function SidebarToggleButton({
+  open,
+  onToggle,
+  theme,
+}: {
+  readonly open: boolean;
+  readonly onToggle: () => void;
+  readonly theme: PluginTheme;
+}) {
+  const label = open ? "Hide sessions sidebar" : "Show sessions sidebar";
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ expanded: open }}
+      onPress={onToggle}
+      style={[
+        styles.iconToggleButton,
+        {
+          backgroundColor: open ? theme.colors.surface2 : theme.colors.surface0,
+          borderColor: theme.colors.border,
+        },
+      ]}
+    >
+      <Icon
+        name={open ? "PanelLeftClose" : "PanelLeft"}
+        size={16}
+        color={theme.colors.foreground}
+      />
+    </Pressable>
+  );
+}
+
+/** Header button toggling the right-hand Paseo Relay Workers drawer with pending warning highlight. */
+export function WorkersToggleButton({
+  open,
+  workerCount,
+  pendingCount,
+  onToggle,
+  theme,
+}: {
+  readonly open: boolean;
+  readonly workerCount: number;
+  readonly pendingCount: number;
+  readonly onToggle: () => void;
+  readonly theme: PluginTheme;
+}) {
+  const highlightPending = pendingCount > 0 && !open;
+  const label =
+    pendingCount > 0
+      ? `Workers (${pendingCount} waiting)`
+      : workerCount > 0
+        ? `Workers (${workerCount})`
+        : "Workers";
+  const foregroundColor = highlightPending
+    ? theme.colors.accentForeground
+    : theme.colors.foreground;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ expanded: open }}
+      onPress={onToggle}
+      style={[
+        styles.workersButton,
+        {
+          backgroundColor: highlightPending
+            ? theme.colors.statusWarning
+            : open
+              ? theme.colors.surface2
+              : theme.colors.surface0,
+          borderColor: highlightPending
+            ? theme.colors.statusWarning
+            : open
+              ? theme.colors.accent
+              : theme.colors.border,
+        },
+      ]}
+    >
+      <Icon name="PanelRight" size={15} color={foregroundColor} />
+      <Text style={[styles.workersButtonText, { color: foregroundColor }]}>
+        Workers
+      </Text>
+      {pendingCount > 0 || workerCount > 0 ? (
+        <View
+          style={[
+            styles.workersCountBadge,
+            {
+              backgroundColor: highlightPending
+                ? theme.colors.surface0
+                : theme.colors.surface2,
+            },
+          ]}
+        >
+          <Text
+            style={[
+              styles.workersCountText,
+              {
+                color: highlightPending
+                  ? theme.colors.statusWarning
+                  : theme.colors.foregroundMuted,
+              },
+            ]}
+          >
+            {pendingCount > 0 ? `${pendingCount}!` : workerCount}
+          </Text>
+        </View>
+      ) : null}
+    </Pressable>
   );
 }
 
@@ -162,11 +306,13 @@ export function ErrorBanner({
 /** Horizontal `@mention` chip strip that inserts handles into a chat composer. */
 export function MentionChipBar({
   handles,
+  botsByProfile,
   onInsert,
   disabled,
   theme,
 }: {
   readonly handles: readonly string[];
+  readonly botsByProfile?: ReadonlyMap<string, BotEntry>;
   readonly onInsert: (handle: string) => void;
   readonly disabled?: boolean;
   readonly theme: PluginTheme;
@@ -182,34 +328,47 @@ export function MentionChipBar({
       style={styles.mentionScroll}
       contentContainerStyle={styles.mentionRow}
     >
-      {handles.map((handle) => (
-        <Pressable
-          key={handle}
-          accessibilityRole="button"
-          accessibilityLabel={`Mention @${handle}`}
-          disabled={disabled}
-          onPress={() => onInsert(handle)}
-          style={[
-            styles.mentionChip,
-            {
-              backgroundColor: theme.colors.surface2,
-              borderColor: theme.colors.border,
-              opacity: disabled ? 0.5 : 1,
-            },
-          ]}
-        >
-          <Text style={[styles.mentionChipText, { color: theme.colors.accent }]}>
-            @{handle}
-          </Text>
-        </Pressable>
-      ))}
+      {handles.map((handle) => {
+        const bot = botsByProfile?.get(handle);
+        return (
+          <Pressable
+            key={handle}
+            accessibilityRole="button"
+            accessibilityLabel={`Mention @${handle}`}
+            disabled={disabled}
+            onPress={() => onInsert(handle)}
+            style={[
+              styles.mentionChip,
+              {
+                backgroundColor: theme.colors.surface2,
+                borderColor: theme.colors.border,
+                opacity: disabled ? 0.5 : 1,
+              },
+            ]}
+          >
+            {bot ? (
+              <BotAvatar
+                profile={bot.profile}
+                title={bot.title}
+                avatarDataUrl={bot.avatarDataUrl}
+                size={14}
+                theme={theme}
+              />
+            ) : null}
+            <Text style={[styles.mentionChipText, { color: theme.colors.accent }]}>
+              @{handle}
+            </Text>
+          </Pressable>
+        );
+      })}
     </ScrollView>
   );
 }
 
-/** Shared chat composer with `@mention` chips, multiline input, and send button. */
+/** Floating rounded pill chat composer with `@mention` chips, Enter-to-send, and circular send action. */
 export function ChatComposer({
   handles,
+  botsByProfile,
   draft,
   onChangeDraft,
   onInsertMention,
@@ -222,6 +381,7 @@ export function ChatComposer({
   theme,
 }: {
   readonly handles: readonly string[];
+  readonly botsByProfile?: ReadonlyMap<string, BotEntry>;
   readonly draft: string;
   readonly onChangeDraft: (text: string) => void;
   readonly onInsertMention: (handle: string) => void;
@@ -235,35 +395,49 @@ export function ChatComposer({
 }) {
   const sendDisabled = disabled || sending || draft.trim().length === 0;
 
+  function handleKeyPress(event: TextInputKeyPressEvent) {
+    if (!shouldSubmitComposerKeyPress(event, Platform.OS)) {
+      return;
+    }
+    if (typeof event.preventDefault === "function") {
+      event.preventDefault();
+    }
+    if (!sendDisabled) {
+      onSend();
+    }
+  }
+
   return (
     <View
       style={[
-        styles.composerBox,
+        styles.composerOuter,
         {
-          backgroundColor: theme.colors.surface1,
-          borderTopColor: theme.colors.border,
-          paddingHorizontal: compact ? 12 : 16,
+          backgroundColor: theme.colors.surface0,
+          paddingHorizontal: compact ? 10 : 16,
+          paddingBottom: compact ? 10 : 14,
         },
       ]}
     >
-      <MentionChipBar
-        handles={handles}
-        onInsert={onInsertMention}
-        disabled={disabled || sending}
-        theme={theme}
-      />
+      <View
+        style={[
+          styles.composerPill,
+          {
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        {errorText ? (
+          <Text style={[styles.composerErrorText, { color: theme.colors.statusDanger }]}>
+            {errorText}
+          </Text>
+        ) : null}
 
-      {errorText ? (
-        <Text style={[styles.composerErrorText, { color: theme.colors.statusDanger }]}>
-          {errorText}
-        </Text>
-      ) : null}
-
-      <View style={styles.composerInputRow}>
         <TextInput
           multiline
           value={draft}
           onChangeText={onChangeDraft}
+          onKeyPress={handleKeyPress}
           placeholder={placeholder}
           placeholderTextColor={theme.colors.foregroundMuted}
           editable={!disabled && !sending}
@@ -271,28 +445,47 @@ export function ChatComposer({
             styles.textInput,
             {
               color: theme.colors.foreground,
-              backgroundColor: theme.colors.surface0,
-              borderColor: theme.colors.border,
             },
           ]}
         />
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Send"
-          disabled={sendDisabled}
-          onPress={onSend}
-          style={[
-            styles.sendButton,
-            {
-              backgroundColor: theme.colors.accent,
-              opacity: sendDisabled ? 0.5 : 1,
-            },
-          ]}
-        >
-          <Text style={[styles.sendButtonText, { color: theme.colors.accentForeground }]}>
-            {sending ? "Sending..." : "Send"}
-          </Text>
-        </Pressable>
+
+        <View style={styles.composerToolbar}>
+          <View style={styles.mentionToolbarSlot}>
+            <MentionChipBar
+              handles={handles}
+              botsByProfile={botsByProfile}
+              onInsert={onInsertMention}
+              disabled={disabled || sending}
+              theme={theme}
+            />
+          </View>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={sending ? "Sending" : "Send"}
+            disabled={sendDisabled}
+            onPress={onSend}
+            style={[
+              styles.sendCircleButton,
+              {
+                backgroundColor: sendDisabled
+                  ? theme.colors.surface2
+                  : theme.colors.accent,
+                opacity: sending ? 0.65 : 1,
+              },
+            ]}
+          >
+            <Icon
+              name="ArrowUp"
+              size={16}
+              color={
+                sendDisabled
+                  ? theme.colors.foregroundMuted
+                  : theme.colors.accentForeground
+              }
+            />
+          </Pressable>
+        </View>
       </View>
     </View>
   );
@@ -366,6 +559,36 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "500",
   },
+  iconToggleButton: {
+    width: 32,
+    height: 32,
+    borderWidth: 1,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  workersButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  workersButtonText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  workersCountBadge: {
+    borderRadius: 999,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+  },
+  workersCountText: {
+    fontSize: 10,
+    fontWeight: "700",
+  },
   toggleButton: {
     borderWidth: 1,
     borderRadius: 7,
@@ -411,17 +634,28 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
   },
   mentionChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
     borderWidth: 1,
     borderRadius: 999,
-    paddingHorizontal: 9,
+    paddingHorizontal: 8,
     paddingVertical: 4,
   },
   mentionChipText: {
     fontSize: 12,
     fontWeight: "600",
   },
-  composerBox: {
-    borderTopWidth: 1,
+  composerOuter: {
+    paddingTop: 6,
+    alignItems: "center",
+  },
+  composerPill: {
+    width: "100%",
+    maxWidth: 780,
+    borderWidth: 1,
+    borderRadius: 20,
+    paddingHorizontal: 14,
     paddingVertical: 10,
     gap: 8,
   },
@@ -429,32 +663,30 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 16,
   },
-  composerInputRow: {
+  textInput: {
+    minHeight: 34,
+    maxHeight: 140,
+    paddingHorizontal: 2,
+    paddingVertical: 2,
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  composerToolbar: {
     flexDirection: "row",
-    alignItems: "flex-end",
+    alignItems: "center",
+    justifyContent: "space-between",
     gap: 8,
   },
-  textInput: {
+  mentionToolbarSlot: {
     flex: 1,
-    minHeight: 40,
-    maxHeight: 120,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    fontSize: 13,
-    lineHeight: 18,
+    minWidth: 0,
   },
-  sendButton: {
-    borderRadius: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    justifyContent: "center",
+  sendCircleButton: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     alignItems: "center",
-  },
-  sendButtonText: {
-    fontSize: 13,
-    fontWeight: "600",
+    justifyContent: "center",
   },
   compactRelayWrapper: {
     flex: 1,

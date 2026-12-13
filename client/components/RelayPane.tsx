@@ -12,6 +12,7 @@ import {
   type RelayScope,
   selectWorkerDecisions,
 } from "../models/relay-view-models.js";
+import { BotAvatar, buildBotsByProfileMap } from "./BotAvatar.js";
 import { DecisionCard } from "./DecisionCards.js";
 
 export interface RelayPaneProps {
@@ -70,6 +71,7 @@ export function RelayPane({
   }, [scopeKey]);
 
   const workers = snapshot ? filterWorkersForScope(snapshot, scope) : [];
+  const botsByProfile = buildBotsByProfileMap(snapshot?.bots);
   const focusedWorker =
     focusedAgentId !== null
       ? (workers.find((worker) => worker.agentId === focusedAgentId) ?? null)
@@ -264,6 +266,7 @@ export function RelayPane({
             const statusInfo = workerStatusStyle(worker.status, theme);
             const decisions = selectWorkerDecisions(snapshot, worker.agentId);
             const workerTitle = worker.title?.trim() || worker.agentId;
+            const workerBot = botsByProfile.get(worker.botProfile);
 
             return (
               <View
@@ -302,9 +305,18 @@ export function RelayPane({
                 </View>
 
                 <View style={styles.metaRow}>
-                  <Text style={[styles.metaChip, { color: theme.colors.accent }]}>
-                    @{worker.botProfile}
-                  </Text>
+                  <View style={styles.botMetaBadge}>
+                    <BotAvatar
+                      profile={worker.botProfile}
+                      title={workerBot?.title ?? worker.botProfile}
+                      avatarDataUrl={workerBot?.avatarDataUrl ?? null}
+                      size={18}
+                      theme={theme}
+                    />
+                    <Text style={[styles.metaChip, { color: theme.colors.accent }]}>
+                      @{worker.botProfile}
+                    </Text>
+                  </View>
                   {worker.branch ? (
                     <Text
                       style={[styles.metaChip, { color: theme.colors.foregroundMuted }]}
@@ -343,6 +355,7 @@ export function RelayPane({
                       <DecisionCard
                         key={decision.id}
                         item={decision}
+                        botsByProfile={botsByProfile}
                         theme={theme}
                         compact={compact}
                         openScreen={openScreen}
@@ -513,6 +526,11 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     gap: 8,
+  },
+  botMetaBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
   },
   metaChip: {
     fontSize: 12,

@@ -1,6 +1,7 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { buildBotsByProfileMap } from "../components/BotAvatar.js";
 import { DecisionCard } from "../components/DecisionCards.js";
 import { ConnectionPill, ErrorBanner } from "../components/ScreenChrome.js";
 import { useRelaySnapshot } from "../hooks/useRelayState.js";
@@ -15,6 +16,7 @@ export function NeedsYouScreen({
   const { snapshot, error, isLoading, isRefreshing, refresh } =
     useRelaySnapshot(host.id);
   const items = snapshot?.needsYou ?? [];
+  const botsByProfile = buildBotsByProfileMap(snapshot?.bots);
 
   return (
     <View style={[styles.screen, { backgroundColor: theme.colors.surface0 }]}>
@@ -124,6 +126,7 @@ export function NeedsYouScreen({
             <DecisionCard
               key={item.id}
               item={item}
+              botsByProfile={botsByProfile}
               theme={theme}
               openScreen={openScreen}
               compact={layout.compact}
