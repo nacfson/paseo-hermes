@@ -1,7 +1,14 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import type { ConnectionStatus } from "../../shared/types.js";
 import { describeConnectionStatus } from "../models/screen-view-models.js";
 
@@ -291,7 +298,20 @@ export function ChatComposer({
   );
 }
 
-/** Responsive split container showing chat alongside docked Relay on wide screens or full-width Relay on compact screens. */
+/** Updates `pinnedRef` when user scrolls while ignoring zero-sized hidden layout events. */
+export function updatePinnedScrollState(
+  event: NativeSyntheticEvent<NativeScrollEvent>,
+  pinnedRef: { current: boolean },
+): void {
+  const { contentOffset, layoutMeasurement, contentSize } = event.nativeEvent;
+  if (layoutMeasurement.height <= 0 || contentSize.height <= 0) {
+    return;
+  }
+  pinnedRef.current =
+    contentOffset.y + layoutMeasurement.height >= contentSize.height - 48;
+}
+
+/** Responsive split container keeping chat mounted across compact Relay drawer toggles. */
 export function RelaySplitLayout({
   compact,
   relayVisible,
@@ -303,15 +323,24 @@ export function RelaySplitLayout({
   readonly relayPane: ReactNode;
   readonly children: ReactNode;
 }) {
-  if (compact && relayVisible) {
-    return <View style={styles.compactRelayWrapper}>{relayPane}</View>;
-  }
+  const compactDrawerOpen = compact && relayVisible;
 
   return (
     <View style={styles.bodySplit}>
-      <View style={styles.chatColumn}>{children}</View>
-      {!compact && relayVisible ? (
-        <View style={styles.wideRelayColumn}>{relayPane}</View>
+      <View
+        style={[styles.chatColumn, compactDrawerOpen ? styles.hidden : null]}
+        accessibilityElementsHidden={compactDrawerOpen}
+        importantForAccessibility={compactDrawerOpen ? "no-hide-descendants" : "auto"}
+        aria-hidden={compactDrawerOpen}
+      >
+        {children}
+      </View>
+      {relayVisible ? (
+        <View
+          style={compact ? styles.compactRelayWrapper : styles.wideRelayColumn}
+        >
+          {relayPane}
+        </View>
       ) : null}
     </View>
   );
@@ -429,7 +458,11 @@ const styles = StyleSheet.create({
   },
   compactRelayWrapper: {
     flex: 1,
+    minWidth: 0,
     minHeight: 0,
+  },
+  hidden: {
+    display: "none",
   },
   bodySplit: {
     flex: 1,

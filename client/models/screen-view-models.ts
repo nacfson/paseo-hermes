@@ -178,9 +178,7 @@ export function resolveBotScreenSelection(input: {
   const requestedSession = input.requestedSessionId?.trim() ?? "";
 
   let activeSessionId: string | null = null;
-  if (bot && !bot.served) {
-    activeSessionId = sessions[0]?.sessionId ?? null;
-  } else if (manualForProfile) {
+  if (manualForProfile) {
     activeSessionId = manualForProfile;
   } else if (requestedSession) {
     activeSessionId = requestedSession;
@@ -191,7 +189,8 @@ export function resolveBotScreenSelection(input: {
   const canSend =
     profile.length > 0 &&
     activeSessionId !== null &&
-    (bot === null || bot.served);
+    bot !== null &&
+    bot.served;
 
   return {
     profile,

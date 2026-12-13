@@ -445,4 +445,160 @@ describe("screen view models", () => {
       hasSettingsDraftChanges(DEFAULT_SETTINGS, { ...DEFAULT_SETTINGS, syncAllowOnce: false }),
     ).toBe(true);
   });
+
+  it("allows session switching and deep-linking on unserved bots while keeping canSend false when unserved or missing", async () => {
+    const { resolveBotScreenSelection } = await import("../../client/models/screen-view-models.js");
+
+    const snapshot = makeSnapshot({
+      bots: [
+        makeBot({
+          profile: "offline-bot",
+          title: "Offline Bot",
+          served: false,
+          canonicalSessionId: null,
+          sessions: [
+            {
+              connectionId: "zotDebian",
+              profile: "offline-bot",
+              sessionId: "sess-older",
+              title: "Older log",
+              isCanonicalBotChat: false,
+              updatedAt: "2026-12-13T07:00:00Z",
+              isRunning: false,
+              unreadCount: 0,
+            },
+            {
+              connectionId: "zotDebian",
+              profile: "offline-bot",
+              sessionId: "sess-newer",
+              title: "Newer log",
+              isCanonicalBotChat: false,
+              updatedAt: "2026-12-13T09:00:00Z",
+              isRunning: false,
+              unreadCount: 0,
+            },
+          ],
+        }),
+      ],
+    });
+
+    const manualSwitch = resolveBotScreenSelection({
+      snapshot,
+      requestedProfile: "offline-bot",
+      requestedSessionId: undefined,
+      manualSelection: { profile: "offline-bot", sessionId: "sess-older" },
+    });
+    expect(manualSwitch.activeSessionId).toBe("sess-older");
+    expect(manualSwitch.canSend).toBe(false);
+
+    const deepLinkedOffline = resolveBotScreenSelection({
+      snapshot,
+      requestedProfile: "offline-bot",
+      requestedSessionId: "sess-older",
+      manualSelection: null,
+    });
+    expect(deepLinkedOffline.activeSessionId).toBe("sess-older");
+    expect(deepLinkedOffline.canSend).toBe(false);
+
+    const unknownBot = resolveBotScreenSelection({
+      snapshot,
+      requestedProfile: "missing-bot",
+      requestedSessionId: "sess-x",
+      manualSelection: null,
+    });
+    expect(unknownBot.bot).toBeNull();
+    expect(unknownBot.activeSessionId).toBe("sess-x");
+    expect(unknownBot.canSend).toBe(false);
+
+    const loadingDeepLink = resolveBotScreenSelection({
+      snapshot: null,
+      requestedProfile: "poteto",
+      requestedSessionId: "sess-1",
+      manualSelection: null,
+    });
+    expect(loadingDeepLink.bot).toBeNull();
+    expect(loadingDeepLink.canSend).toBe(false);
+  });
+
+  it("keeps chat children mounted and hidden via display:none when compact Relay drawer opens", async () => {
+    const { isValidElement } = await import("react");
+    const { RelaySplitLayout } = await import("../../client/components/ScreenChrome.js");
+
+    function flattenStyle(style: unknown): Record<string, unknown> {
+      if (Array.isArray(style)) {
+        return Object.assign({}, ...style.map(flattenStyle));
+      }
+      if (style && typeof style === "object") {
+        return { ...style };
+      }
+      return {};
+    }
+
+    function containsValue(node: unknown, target: string): boolean {
+      if (node === target) {
+        return true;
+      }
+      if (Array.isArray(node)) {
+        return node.some((item) => containsValue(item, target));
+      }
+      if (isValidElement<{ children?: unknown }>(node)) {
+        return containsValue(node.props.children, target);
+      }
+      return false;
+    }
+
+    function findElementWithChild(
+      node: unknown,
+      target: string,
+    ): { readonly style?: unknown } | null {
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findElementWithChild(item, target);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      if (!isValidElement<{ children?: unknown; style?: unknown }>(node)) {
+        return null;
+      }
+      const directChildren = node.props.children;
+      if (
+        directChildren === target ||
+        (Array.isArray(directChildren) && directChildren.includes(target))
+      ) {
+        return node.props;
+      }
+      return findElementWithChild(directChildren, target);
+    }
+
+    const closedTree = RelaySplitLayout({
+      compact: true,
+      relayVisible: false,
+      relayPane: "RELAY_PANE",
+      children: "CHAT_SCROLL_VIEW",
+    });
+
+    const openTree = RelaySplitLayout({
+      compact: true,
+      relayVisible: true,
+      relayPane: "RELAY_PANE",
+      children: "CHAT_SCROLL_VIEW",
+    });
+
+    expect(isValidElement(closedTree)).toBe(true);
+    expect(isValidElement(openTree)).toBe(true);
+    expect(containsValue(openTree, "CHAT_SCROLL_VIEW")).toBe(true);
+    expect(containsValue(openTree, "RELAY_PANE")).toBe(true);
+
+    if (isValidElement<{ children?: unknown; style?: unknown }>(closedTree) && isValidElement<{ children?: unknown; style?: unknown }>(openTree)) {
+      expect(openTree.type).toBe(closedTree.type);
+      expect(flattenStyle(openTree.props.style)).toEqual(flattenStyle(closedTree.props.style));
+    }
+
+    const closedChatWrapper = findElementWithChild(closedTree, "CHAT_SCROLL_VIEW");
+    const openChatWrapper = findElementWithChild(openTree, "CHAT_SCROLL_VIEW");
+    expect(openChatWrapper).not.toBeNull();
+    expect(flattenStyle(closedChatWrapper?.style).display).not.toBe("none");
+    expect(flattenStyle(openChatWrapper?.style).display).toBe("none");
+  });
 });

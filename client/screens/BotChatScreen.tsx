@@ -3,8 +3,6 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import {
-  type NativeScrollEvent,
-  type NativeSyntheticEvent,
   Pressable,
   type ScrollView as NativeScrollView,
   StyleSheet,
@@ -20,6 +18,7 @@ import {
   ErrorBanner,
   RelaySplitLayout,
   RelayToggleButton,
+  updatePinnedScrollState,
 } from "../components/ScreenChrome.js";
 import { useBotSessionStream, useRelaySnapshot } from "../hooks/useRelayState.js";
 import { filterWorkersForScope } from "../models/relay-view-models.js";
@@ -32,11 +31,6 @@ import {
 
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function isNearScrollBottom(event: NativeSyntheticEvent<NativeScrollEvent>): boolean {
-  const { contentOffset, layoutMeasurement, contentSize } = event.nativeEvent;
-  return contentOffset.y + layoutMeasurement.height >= contentSize.height - 48;
 }
 
 function toolStatusColor(
@@ -280,12 +274,13 @@ export function BotChatScreen({
 
   const lastMessage = stream.messages[stream.messages.length - 1];
   const scrollSignal = `${selection.profile}:${selection.activeSessionId ?? ""}:${stream.messages.length}:${lastMessage?.kind === "assistant" ? lastMessage.text.length : 0}:${stream.pendingPrompts.length}`;
+  const chatHidden = layout.compact && relayVisible;
 
   useEffect(() => {
-    if (pinnedToBottomRef.current) {
+    if (!chatHidden && pinnedToBottomRef.current) {
       transcriptRef.current?.scrollToEnd({ animated: false });
     }
-  }, [scrollSignal]);
+  }, [scrollSignal, chatHidden]);
 
   const isRunning = stream.isRunning || (selection.bot?.isRunning ?? false);
   const botTitle = selection.bot?.title.trim() || selection.profile || "Bot Chat";
@@ -472,9 +467,7 @@ export function BotChatScreen({
       >
         <ScrollView
           ref={transcriptRef}
-          onScroll={(event) => {
-            pinnedToBottomRef.current = isNearScrollBottom(event);
-          }}
+          onScroll={(event) => updatePinnedScrollState(event, pinnedToBottomRef)}
           scrollEventThrottle={100}
           style={styles.transcriptScroll}
           contentContainerStyle={[
@@ -577,7 +570,9 @@ export function BotChatScreen({
           placeholder={
             selection.canSend
               ? `Message @${selection.profile}...`
-              : "Read-only profile"
+              : selection.bot && !selection.bot.served
+                ? "Read-only profile"
+                : "Waiting for bot connection..."
           }
           disabled={!selection.canSend}
           sending={sending}
