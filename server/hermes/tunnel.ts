@@ -1,10 +1,11 @@
 import net from "node:net";
 import {
+  attachChildTerminationMonitor,
   createStderrTailCollector,
   defaultSpawnProcess,
-  formatChildExitMessage,
   resolveCommandOverride,
   terminateChildProcess,
+  type ChildTerminationMonitor,
   type SpawnedChildProcess,
   type SpawnProcessFn,
 } from "./tickets.js";
@@ -166,7 +167,7 @@ export class SshPortTunnel {
   private readonly onExit?: (error: SshTunnelError) => void;
   private state: TunnelState = { kind: "idle" };
   private activeChild: SpawnedChildProcess | null = null;
-  private childClosed = false;
+  private terminationMonitor: ChildTerminationMonitor | null = null;
   private getStderrTail: () => string = () => "";
   private startupAbort: AbortController | null = null;
 
@@ -222,7 +223,9 @@ export class SshPortTunnel {
     const abortController = new AbortController();
     this.startupAbort = abortController;
     const promise = this.startInternal(remotePort, targetHost, abortController);
-    this.state = { kind: "starting", promise };
+    if (this.state.kind === "idle") {
+      this.state = { kind: "starting", promise };
+    }
     return promise;
   }
 
@@ -241,19 +244,22 @@ export class SshPortTunnel {
 
     this.startupAbort?.abort();
     const child = this.activeChild;
+    const monitor = this.terminationMonitor;
     let resolveClose: () => void = () => undefined;
     const promise = new Promise<void>((resolve) => {
       resolveClose = resolve;
     });
     this.state = { kind: "closing", promise };
 
+    monitor?.dispose();
     if (child) {
       await terminateChildProcess(child, {
         graceMs: this.closeGraceMs,
-        isClosed: () => this.childClosed,
+        isClosed: () => monitor?.hasExited() ?? false,
       });
     }
     this.activeChild = null;
+    this.terminationMonitor = null;
     this.startupAbort = null;
     this.state = { kind: "closed" };
     resolveClose();
@@ -264,102 +270,80 @@ export class SshPortTunnel {
     targetHost: string,
     abortController: AbortController,
   ): Promise<{ localPort: number }> {
-    let localPort: number;
+    let child: SpawnedChildProcess | null = null;
+    let monitor: ChildTerminationMonitor | null = null;
+    let startupSettled = false;
+
     try {
-      localPort = await this.allocatePort();
+      const localPort = await this.allocatePort();
       if (abortController.signal.aborted) {
         throw new SshTunnelError("closed", "SSH tunnel closed before spawn");
       }
-    } catch (error) {
-      if (this.state.kind === "starting") {
-        this.startupAbort = null;
-        this.state = { kind: "closed" };
-      }
-      throw error;
-    }
 
-    const args = [
-      "-N",
-      "-T",
-      "-o",
-      "ExitOnForwardFailure=yes",
-      "-o",
-      "ServerAliveInterval=15",
-      "-o",
-      "ServerAliveCountMax=3",
-      "-L",
-      `127.0.0.1:${localPort}:${targetHost}:${remotePort}`,
-      this.sshHost,
-    ];
+      const args = [
+        "-N",
+        "-T",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-L",
+        `127.0.0.1:${localPort}:${targetHost}:${remotePort}`,
+        this.sshHost,
+      ];
 
-    const child = this.spawnProcess(this.sshCommand, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    this.activeChild = child;
-    this.childClosed = false;
-    this.getStderrTail = createStderrTailCollector(child.stderr);
+      child = this.spawnProcess(this.sshCommand, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      this.activeChild = child;
+      this.getStderrTail = createStderrTailCollector(child.stderr);
 
-    child.stdout?.resume();
+      child.stdout?.resume();
 
-    let startupSettled = false;
-    let rejectEarlyExit: ((error: SshTunnelError) => void) | null = null;
-    const earlyExitPromise = new Promise<never>((_resolve, reject) => {
-      rejectEarlyExit = reject;
-    });
+      let rejectEarlyExit: ((error: SshTunnelError) => void) | null = null;
+      const earlyExitPromise = new Promise<never>((_resolve, reject) => {
+        rejectEarlyExit = reject;
+      });
 
-    const handleChildTerminated = (
-      code: number | null,
-      signal: NodeJS.Signals | null,
-      errorDetail?: string,
-    ) => {
-      if (this.childClosed) {
-        return;
-      }
-      this.childClosed = true;
-      abortController.abort();
+      monitor = attachChildTerminationMonitor(child, {
+        subject: "SSH tunnel",
+        isActive: () =>
+          this.state.kind === "starting" || this.state.kind === "running",
+        onTerminated: (detail) => {
+          const stderr = this.getStderrTail();
+          const tunnelError = new SshTunnelError(
+            "tunnel_exited",
+            stderr ? `${detail}: ${stderr}` : detail,
+          );
 
-      if (this.state.kind === "closing" || this.state.kind === "closed") {
-        return;
-      }
+          if (!startupSettled && this.state.kind === "starting") {
+            startupSettled = true;
+            rejectEarlyExit?.(tunnelError);
+            abortController.abort();
+            return;
+          }
 
-      const detail =
-        errorDetail ?? formatChildExitMessage("SSH tunnel", code, signal);
-      const stderr = this.getStderrTail();
-      const tunnelError = new SshTunnelError(
-        "tunnel_exited",
-        stderr ? `${detail}: ${stderr}` : detail,
-      );
+          if (this.state.kind === "running") {
+            this.activeChild = null;
+            this.terminationMonitor = null;
+            this.state = { kind: "closed" };
+            this.onExit?.(tunnelError);
+          }
+        },
+      });
+      this.terminationMonitor = monitor;
 
-      if (!startupSettled && this.state.kind === "starting") {
-        startupSettled = true;
-        rejectEarlyExit?.(tunnelError);
-        return;
-      }
-
-      if (this.state.kind === "running") {
-        this.activeChild = null;
-        this.state = { kind: "closed" };
-        this.onExit?.(tunnelError);
-      }
-    };
-
-    child.on("error", (error) => {
-      handleChildTerminated(null, null, `SSH tunnel error: ${error.message}`);
-    });
-    child.on("exit", (code, signal) => {
-      handleChildTerminated(code, signal);
-    });
-    child.on("close", (code, signal) => {
-      handleChildTerminated(code, signal);
-    });
-
-    try {
       await Promise.race([
         this.waitForReadiness(localPort, abortController.signal),
         earlyExitPromise,
       ]);
+      if (!abortController.signal.aborted && monitor.hasExited()) {
+        await earlyExitPromise;
+      }
       startupSettled = true;
-      if (abortController.signal.aborted || this.childClosed) {
+      if (abortController.signal.aborted) {
         throw new SshTunnelError("closed", "SSH tunnel closed during startup");
       }
       this.startupAbort = null;
@@ -368,17 +352,21 @@ export class SshPortTunnel {
     } catch (error) {
       startupSettled = true;
       abortController.abort();
-      if (this.state.kind === "starting") {
+      monitor?.dispose();
+      if (this.state.kind === "idle" || this.state.kind === "starting") {
         let resolveFail: () => void = () => undefined;
         const failPromise = new Promise<void>((resolve) => {
           resolveFail = resolve;
         });
         this.state = { kind: "closing", promise: failPromise };
-        await terminateChildProcess(child, {
-          graceMs: this.closeGraceMs,
-          isClosed: () => this.childClosed,
-        });
+        if (child) {
+          await terminateChildProcess(child, {
+            graceMs: this.closeGraceMs,
+            isClosed: () => monitor?.hasExited() ?? false,
+          });
+        }
         this.activeChild = null;
+        this.terminationMonitor = null;
         this.startupAbort = null;
         this.state = { kind: "closed" };
         resolveFail();
@@ -393,19 +381,23 @@ export class SshPortTunnel {
   ): Promise<void> {
     const deadline = Date.now() + this.readinessTimeoutMs;
     while (!signal.aborted) {
-      const ready = await this.probePort(
-        "127.0.0.1",
-        localPort,
-        this.probeConnectTimeoutMs,
-      );
-      if (ready) {
-        return;
+      const childExited = this.terminationMonitor?.hasExited() ?? false;
+      if (!childExited) {
+        const ready = await this.probePort(
+          "127.0.0.1",
+          localPort,
+          this.probeConnectTimeoutMs,
+        );
+        if (ready && !(this.terminationMonitor?.hasExited() ?? false)) {
+          return;
+        }
       }
       if (signal.aborted) {
         throw new SshTunnelError("closed", "SSH tunnel closed during startup");
       }
+      const exitedAfterProbe = this.terminationMonitor?.hasExited() ?? false;
       const remaining = deadline - Date.now();
-      if (remaining <= 0) {
+      if (remaining <= 0 && !exitedAfterProbe) {
         const stderr = this.getStderrTail();
         throw new SshTunnelError(
           "readiness_timeout",
@@ -414,7 +406,10 @@ export class SshPortTunnel {
             : `Timed out waiting for SSH tunnel on 127.0.0.1:${localPort}`,
         );
       }
-      await sleepWithAbort(Math.min(this.probeIntervalMs, remaining), signal);
+      const waitMs = exitedAfterProbe
+        ? Math.max(this.probeIntervalMs, 50)
+        : Math.min(this.probeIntervalMs, remaining);
+      await sleepWithAbort(waitMs, signal);
     }
     throw new SshTunnelError("closed", "SSH tunnel closed during startup");
   }

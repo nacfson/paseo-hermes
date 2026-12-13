@@ -261,4 +261,104 @@ describe("SshPortTunnel", () => {
     expect(exitErrors[0]?.code).toBe("tunnel_exited");
     expect(exitErrors[0]?.message).toContain("Connection closed by remote host");
   });
+
+  it("waits for close so stderr arriving between exit and close is preserved on startup and running", async () => {
+    const startupChild = new FakeTunnelChild();
+    const startupTunnel = new SshPortTunnel({
+      sshHost: "zotDebian",
+      probeIntervalMs: 10,
+      readinessTimeoutMs: 2_000,
+      spawnProcess: () => {
+        setTimeout(() => {
+          startupChild.emit("exit", 255, null);
+        }, 10);
+        setTimeout(() => {
+          startupChild.stderr.write("Permission denied (publickey)\n");
+          startupChild.emit("close", 255, null);
+        }, 18);
+        return startupChild;
+      },
+    });
+
+    const startupError = await startupTunnel
+      .start(8642)
+      .catch((error: unknown) => error);
+    expect(startupError).toBeInstanceOf(SshTunnelError);
+    if (startupError instanceof SshTunnelError) {
+      expect(startupError.code).toBe("tunnel_exited");
+      expect(startupError.message).toContain("SSH tunnel exited with code 255");
+      expect(startupError.message).toContain("Permission denied (publickey)");
+    }
+    expect(startupChild.killSignals).toEqual([]);
+
+    const runningChild = new FakeTunnelChild();
+    const server = net.createServer();
+    cleanups.push(async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const runningExitErrors: SshTunnelError[] = [];
+    const runningTunnel = new SshPortTunnel({
+      sshHost: "zotDebian",
+      probeIntervalMs: 10,
+      readinessTimeoutMs: 2_000,
+      onExit: (error) => {
+        runningExitErrors.push(error);
+      },
+      spawnProcess: (_command, args) => {
+        const forwardArg = args[args.length - 2] ?? "";
+        const localPort = Number(forwardArg.split(":")[1]);
+        server.listen(localPort, "127.0.0.1");
+        return runningChild;
+      },
+    });
+
+    await runningTunnel.start(8642);
+    runningChild.emit("exit", 1, null);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    runningChild.stderr.write("mux connection dropped\n");
+    runningChild.emit("close", 1, null);
+
+    expect(runningExitErrors).toHaveLength(1);
+    expect(runningExitErrors[0]?.code).toBe("tunnel_exited");
+    expect(runningExitErrors[0]?.message).toContain("mux connection dropped");
+  });
+
+  it("transitions to closed instead of wedging in starting when spawnProcess or allocatePort throws synchronously", async () => {
+    const syncSpawnTunnel = new SshPortTunnel({
+      sshHost: "zotDebian",
+      allocatePort: async () => 45124,
+      spawnProcess: () => {
+        throw new Error("ERR_INVALID_ARG_VALUE");
+      },
+    });
+
+    await expect(syncSpawnTunnel.start(8642)).rejects.toThrow(
+      "ERR_INVALID_ARG_VALUE",
+    );
+    const secondStartErr = await syncSpawnTunnel
+      .start(8642)
+      .catch((error: unknown) => error);
+    expect(secondStartErr).toBeInstanceOf(SshTunnelError);
+    if (secondStartErr instanceof SshTunnelError) {
+      expect(secondStartErr.code).toBe("closed");
+    }
+    await expect(syncSpawnTunnel.close()).resolves.toBeUndefined();
+
+    const syncAllocTunnel = new SshPortTunnel({
+      sshHost: "zotDebian",
+      allocatePort: () => {
+        throw new Error("sync alloc failure");
+      },
+    });
+    await expect(syncAllocTunnel.start(8642)).rejects.toThrow(
+      "sync alloc failure",
+    );
+    const secondAllocErr = await syncAllocTunnel
+      .start(8642)
+      .catch((error: unknown) => error);
+    expect(secondAllocErr).toBeInstanceOf(SshTunnelError);
+    if (secondAllocErr instanceof SshTunnelError) {
+      expect(secondAllocErr.code).toBe("closed");
+    }
+  });
 });

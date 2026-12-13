@@ -581,4 +581,81 @@ describe("HermesTicketBroker", () => {
     });
     await broker.close();
   });
+
+  it("preserves exit code and trailing stderr when stdout closes before child exit and close", async () => {
+    const child = new FakeChildProcess({ exitOnStdinEnd: false });
+    const broker = new HermesTicketBroker({
+      mode: "local",
+      sshHost: "zotDebian",
+      spawnProcess: () => {
+        queueMicrotask(() => {
+          child.stdout.write(
+            '{"type":"hello","protocol":1,"endpoint":{"host":"127.0.0.1","port":8642}}\n',
+          );
+        });
+        return child;
+      },
+    });
+
+    await broker.start();
+
+    const first = broker.mintInteractive();
+    await new Promise((resolve) => setImmediate(resolve));
+    child.stdout.write(
+      '{"id":1,"ok":true,"ticket":"keep-secret-abc","expires_in":60}\n',
+    );
+    await first;
+
+    const pending = broker.mintHttp("poteto");
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // Real Node ChildProcess can close stdout (firing rl 'close') before exit/stderr/close.
+    child.stdout.end();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    child.stderr.write("fatal stderr with keep-secret-abc ");
+    child.emit("exit", 17, null);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    child.stderr.write("and trailing detail\n");
+    child.emit("close", 17, null);
+
+    const caught = await pending.catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(HermesTicketError);
+    if (caught instanceof HermesTicketError) {
+      expect(caught.code).toBe("process_exited");
+      expect(caught.message).toContain("exited with code 17");
+      expect(caught.message).toContain("fatal stderr with [REDACTED]");
+      expect(caught.message).toContain("and trailing detail");
+      expect(caught.message).not.toContain("keep-secret-abc");
+      expect(caught.message).not.toContain("stdout closed unexpectedly");
+    }
+  });
+
+  it("still fails if stdout closes without a subsequent process exit or close event", async () => {
+    const child = new FakeChildProcess({ exitOnStdinEnd: false });
+    const broker = new HermesTicketBroker({
+      mode: "local",
+      sshHost: "zotDebian",
+      spawnProcess: () => {
+        queueMicrotask(() => {
+          child.stdout.write(
+            '{"type":"hello","protocol":1,"endpoint":{"host":"127.0.0.1","port":8642}}\n',
+          );
+        });
+        return child;
+      },
+    });
+
+    await broker.start();
+    const pending = broker.mintInteractive();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    child.stdout.end();
+
+    const caught = await pending.catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(HermesTicketError);
+    if (caught instanceof HermesTicketError) {
+      expect(caught.code).toBe("process_exited");
+      expect(caught.message).toContain("stdout closed unexpectedly");
+    }
+  });
 });

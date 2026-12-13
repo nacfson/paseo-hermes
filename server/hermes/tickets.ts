@@ -211,6 +211,85 @@ export function formatChildExitMessage(
   return `${subject} exited unexpectedly`;
 }
 
+export interface ChildTerminationMonitor {
+  hasExited(): boolean;
+  hasClosed(): boolean;
+  notifyStdoutClosed(): void;
+  dispose(): void;
+}
+
+/** Coordinates `error`, `exit`, `close`, and optional `stdout` EOF so stderr drains before error reporting. */
+export function attachChildTerminationMonitor(
+  child: SpawnedChildProcess,
+  options: {
+    readonly subject: string;
+    readonly isActive: () => boolean;
+    readonly onTerminated: (detail: string) => void;
+    readonly fallbackDelayMs?: number;
+  },
+): ChildTerminationMonitor {
+  const fallbackDelayMs = options.fallbackDelayMs ?? EXIT_CLOSE_FALLBACK_MS;
+  let exited = false;
+  let closed = false;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearFallback = () => {
+    if (fallbackTimer) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+  };
+
+  const finalize = (detail: string) => {
+    clearFallback();
+    if (closed) {
+      return;
+    }
+    closed = true;
+    exited = true;
+    if (options.isActive()) {
+      options.onTerminated(detail);
+    }
+  };
+
+  const scheduleFallback = (detail: string) => {
+    clearFallback();
+    fallbackTimer = setTimeout(() => {
+      fallbackTimer = null;
+      finalize(detail);
+    }, fallbackDelayMs);
+    fallbackTimer.unref?.();
+  };
+
+  child.on("error", (error) => {
+    finalize(`${options.subject} process error: ${error.message}`);
+  });
+
+  child.on("exit", (code, signal) => {
+    exited = true;
+    if (!closed && options.isActive()) {
+      scheduleFallback(formatChildExitMessage(options.subject, code, signal));
+    }
+  });
+
+  child.on("close", (code, signal) => {
+    finalize(formatChildExitMessage(options.subject, code, signal));
+  });
+
+  return {
+    hasExited: () => exited,
+    hasClosed: () => closed,
+    notifyStdoutClosed: () => {
+      if (!exited && !closed && !fallbackTimer && options.isActive()) {
+        scheduleFallback(`${options.subject} stdout closed unexpectedly`);
+      }
+    },
+    dispose: () => {
+      clearFallback();
+    },
+  };
+}
+
 /** Collects a bounded trailing window of child stderr text without retaining unbounded logs. */
 export function createStderrTailCollector(stderr: Readable | null): () => string {
   let tail = "";
@@ -421,8 +500,7 @@ export class HermesTicketBroker {
   private getStderrTail: () => string = () => "";
   private activeChild: SpawnedChildProcess | null = null;
   private activeRl: readline.Interface | null = null;
-  private childClosed = false;
-  private exitFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private terminationMonitor: ChildTerminationMonitor | null = null;
   private rejectHello: ((error: HermesTicketError) => void) | null = null;
   private resolveHello: ((endpoint: GatewayEndpointInfo) => void) | null = null;
 
@@ -466,7 +544,6 @@ export class HermesTicketBroker {
     }
 
     this.activeChild = child;
-    this.childClosed = false;
     this.getStderrTail = createStderrTailCollector(child.stderr);
 
     const rl = readline.createInterface({
@@ -524,38 +601,21 @@ export class HermesTicketBroker {
       promise: helloPromise,
     };
 
+    const monitor = attachChildTerminationMonitor(child, {
+      subject: "Ticket broker",
+      isActive: () =>
+        this.state.kind === "starting" || this.state.kind === "ready",
+      onTerminated: (detail) => {
+        this.handleProcessEnded(detail);
+      },
+    });
+    this.terminationMonitor = monitor;
+
     rl.on("line", (line) => {
       this.handleStdoutLine(line);
     });
     rl.on("close", () => {
-      if (this.state.kind === "starting" || this.state.kind === "ready") {
-        this.handleProcessEnded("Ticket broker stdout closed unexpectedly");
-      }
-    });
-    child.on("error", (error) => {
-      this.handleProcessEnded(`Ticket broker process error: ${error.message}`);
-    });
-    child.on("exit", (code, signal) => {
-      // Wait briefly for stdio streams to flush and emit 'close' before failing pending requests.
-      if (this.exitFallbackTimer) {
-        clearTimeout(this.exitFallbackTimer);
-      }
-      this.exitFallbackTimer = setTimeout(() => {
-        this.exitFallbackTimer = null;
-        this.handleProcessEnded(
-          formatChildExitMessage("Ticket broker", code, signal),
-        );
-      }, EXIT_CLOSE_FALLBACK_MS);
-      this.exitFallbackTimer.unref?.();
-    });
-    child.on("close", (code, signal) => {
-      if (this.exitFallbackTimer) {
-        clearTimeout(this.exitFallbackTimer);
-        this.exitFallbackTimer = null;
-      }
-      this.handleProcessEnded(
-        formatChildExitMessage("Ticket broker", code, signal),
-      );
+      monitor.notifyStdoutClosed();
     });
 
     return helloPromise;
@@ -594,6 +654,7 @@ export class HermesTicketBroker {
     const closeError = new HermesTicketError("closed", "Ticket broker closed");
     const child = this.activeChild;
     const rl = this.activeRl;
+    const monitor = this.terminationMonitor;
 
     let resolveClose: () => void = () => undefined;
     const promise = new Promise<void>((resolve) => {
@@ -601,10 +662,7 @@ export class HermesTicketBroker {
     });
     this.state = { kind: "closing", promise };
 
-    if (this.exitFallbackTimer) {
-      clearTimeout(this.exitFallbackTimer);
-      this.exitFallbackTimer = null;
-    }
+    monitor?.dispose();
     this.rejectAllPending(closeError);
     this.rejectHello?.(closeError);
     rl?.close();
@@ -613,11 +671,12 @@ export class HermesTicketBroker {
       await terminateChildProcess(child, {
         graceMs: this.closeGraceMs,
         endStdin: true,
-        isClosed: () => this.childClosed,
+        isClosed: () => monitor?.hasExited() ?? false,
       });
     }
     this.activeChild = null;
     this.activeRl = null;
+    this.terminationMonitor = null;
     this.state = { kind: "closed", reason: "closed" };
     resolveClose();
   }
@@ -781,7 +840,6 @@ export class HermesTicketBroker {
   }
 
   private handleProcessEnded(rawReason: string): void {
-    this.childClosed = true;
     if (this.state.kind === "closing" || this.state.kind === "closed") {
       return;
     }
@@ -793,6 +851,7 @@ export class HermesTicketBroker {
     this.activeRl?.close();
     this.activeChild = null;
     this.activeRl = null;
+    this.terminationMonitor = null;
     this.state = { kind: "closed", reason: message };
   }
 
@@ -806,10 +865,8 @@ export class HermesTicketBroker {
     });
     this.state = { kind: "closing", promise };
 
-    if (this.exitFallbackTimer) {
-      clearTimeout(this.exitFallbackTimer);
-      this.exitFallbackTimer = null;
-    }
+    const monitor = this.terminationMonitor;
+    monitor?.dispose();
     this.rejectAllPending(error);
     const child = this.activeChild;
     this.activeRl?.close();
@@ -817,11 +874,12 @@ export class HermesTicketBroker {
       await terminateChildProcess(child, {
         graceMs: this.closeGraceMs,
         endStdin: true,
-        isClosed: () => this.childClosed,
+        isClosed: () => monitor?.hasExited() ?? false,
       });
     }
     this.activeChild = null;
     this.activeRl = null;
+    this.terminationMonitor = null;
     this.state = { kind: "closed", reason: error.message };
     resolveClosing();
   }
