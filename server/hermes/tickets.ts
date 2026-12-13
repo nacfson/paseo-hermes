@@ -473,12 +473,25 @@ export function validateSshHost<E extends Error>(
   return sshHost;
 }
 
+const REMOTE_HERMES_PATH_PREFIX =
+  "$HOME/.local/bin:$HOME/.hermes/hermes-agent/.hermes/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin";
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 /** Resolves the command and arguments used to launch `hermes gateway tickets --serve`. */
 export function buildTicketsCommand(config: TicketsCommandConfig): {
   command: string;
   args: string[];
 } {
   const hermesCommand = resolveCommandOverride(config.hermesCommand, "hermes");
+  if (/[\0\r\n]/.test(hermesCommand)) {
+    throw new HermesTicketError(
+      "invalid_request",
+      "hermesCommand must not contain control characters",
+    );
+  }
   if (config.mode === "local") {
     return {
       command: hermesCommand,
@@ -490,6 +503,7 @@ export function buildTicketsCommand(config: TicketsCommandConfig): {
     (message) => new HermesTicketError("invalid_request", message),
   );
   const sshCommand = resolveCommandOverride(config.sshCommand, "ssh");
+  const remoteCommand = `sh -c 'PATH="${REMOTE_HERMES_PATH_PREFIX}:$PATH"; exec "$1" gateway tickets --serve' _ ${shellSingleQuote(hermesCommand)}`;
   return {
     command: sshCommand,
     args: [
@@ -497,14 +511,17 @@ export function buildTicketsCommand(config: TicketsCommandConfig): {
       "-o",
       "BatchMode=yes",
       "-o",
+      "ControlMaster=no",
+      "-o",
+      "ControlPath=none",
+      "-o",
+      "ControlPersist=no",
+      "-o",
       "ServerAliveInterval=15",
       "-o",
       "ServerAliveCountMax=3",
       sshHost,
-      hermesCommand,
-      "gateway",
-      "tickets",
-      "--serve",
+      remoteCommand,
     ],
   };
 }

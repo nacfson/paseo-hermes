@@ -77,6 +77,12 @@ export interface SidebarModel {
   readonly rows: readonly SidebarRowModel[];
 }
 
+export interface SidebarConnectionFallback {
+  readonly label: string;
+  readonly statusText: string;
+  readonly tone: "warning" | "danger" | "muted";
+}
+
 export interface WorkspaceOwnerBadge {
   readonly label: string;
   readonly tone: "warning" | "muted";
@@ -209,6 +215,45 @@ export function buildSidebarModel(snapshot: RelaySnapshot): SidebarModel {
     bots,
     rows,
   };
+}
+
+/** Returns a fallback Hermes Bots row descriptor when no bots or groups are currently loaded. */
+export function getSidebarConnectionFallback(
+  model: SidebarModel,
+): SidebarConnectionFallback | null {
+  if (model.bots.length > 0 || model.groups.length > 0) {
+    return null;
+  }
+  switch (model.connection.kind) {
+    case "error":
+      return {
+        label: "Hermes Bots",
+        statusText: "offline",
+        tone: "danger",
+      };
+    case "connecting":
+      return {
+        label: "Hermes Bots",
+        statusText: "connecting",
+        tone: "warning",
+      };
+    case "disconnected":
+      return {
+        label: "Hermes Bots",
+        statusText: "offline",
+        tone: "muted",
+      };
+    case "connected":
+      return {
+        label: "Hermes Bots",
+        statusText: "none",
+        tone: "muted",
+      };
+    default: {
+      const _exhaustive: never = model.connection;
+      return _exhaustive;
+    }
+  }
 }
 
 function workerBadgePriority(worker: WorkerLink): number {

@@ -80,11 +80,14 @@ function captureWrittenLines(stream: PassThrough): string[] {
 }
 
 describe("buildTicketsCommand", () => {
-  it("builds SSH command with BatchMode=yes and keepalives for zotDebian", () => {
+  it("builds SSH command with BatchMode=yes, ControlMaster disabled, keepalives, and non-interactive PATH lookup", () => {
     const result = buildTicketsCommand({
       mode: "ssh",
       sshHost: "zotDebian",
     });
+
+    const expectedRemoteCommand =
+      `sh -c 'PATH="$HOME/.local/bin:$HOME/.hermes/hermes-agent/.hermes/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; exec "$1" gateway tickets --serve' _ 'hermes'`;
 
     expect(result.command).toBe("ssh");
     expect(result.args).toEqual([
@@ -92,29 +95,17 @@ describe("buildTicketsCommand", () => {
       "-o",
       "BatchMode=yes",
       "-o",
-      "ServerAliveInterval=15",
+      "ControlMaster=no",
       "-o",
-      "ServerAliveCountMax=3",
-      "zotDebian",
-      "hermes",
-      "gateway",
-      "tickets",
-      "--serve",
-    ]);
-    expect([result.command, ...result.args]).toEqual([
-      "ssh",
-      "-T",
+      "ControlPath=none",
       "-o",
-      "BatchMode=yes",
+      "ControlPersist=no",
       "-o",
       "ServerAliveInterval=15",
       "-o",
       "ServerAliveCountMax=3",
       "zotDebian",
-      "hermes",
-      "gateway",
-      "tickets",
-      "--serve",
+      expectedRemoteCommand,
     ]);
   });
 
@@ -160,7 +151,7 @@ describe("buildTicketsCommand", () => {
     expect(localWithEmpty).toEqual(localWithUndefined);
   });
 
-  it("honors non-empty sshCommand and hermesCommand overrides and rejects empty or unsafe sshHost", () => {
+  it("honors non-empty sshCommand and hermesCommand overrides, quotes remote command safely, and rejects unsafe inputs", () => {
     const sshCustom = buildTicketsCommand({
       mode: "ssh",
       sshHost: "zotDebian",
@@ -174,16 +165,28 @@ describe("buildTicketsCommand", () => {
         "-o",
         "BatchMode=yes",
         "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ControlPersist=no",
+        "-o",
         "ServerAliveInterval=15",
         "-o",
         "ServerAliveCountMax=3",
         "zotDebian",
-        "/opt/hermes/bin/hermes",
-        "gateway",
-        "tickets",
-        "--serve",
+        `sh -c 'PATH="$HOME/.local/bin:$HOME/.hermes/hermes-agent/.hermes/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; exec "$1" gateway tickets --serve' _ '/opt/hermes/bin/hermes'`,
       ],
     });
+
+    const sshQuoted = buildTicketsCommand({
+      mode: "ssh",
+      sshHost: "zotDebian",
+      hermesCommand: "/opt/o'neil/hermes",
+    });
+    expect(sshQuoted.args[sshQuoted.args.length - 1]).toContain(
+      ` _ '/opt/o'\\''neil/hermes'`,
+    );
 
     const localCustom = buildTicketsCommand({
       mode: "local",
@@ -194,6 +197,14 @@ describe("buildTicketsCommand", () => {
       command: "/opt/hermes/bin/hermes",
       args: ["gateway", "tickets", "--serve"],
     });
+
+    expect(() =>
+      buildTicketsCommand({
+        mode: "ssh",
+        sshHost: "zotDebian",
+        hermesCommand: "hermes\nid",
+      }),
+    ).toThrow(HermesTicketError);
 
     expect(() =>
       buildTicketsCommand({
@@ -265,14 +276,17 @@ describe("HermesTicketBroker", () => {
       "-o",
       "BatchMode=yes",
       "-o",
+      "ControlMaster=no",
+      "-o",
+      "ControlPath=none",
+      "-o",
+      "ControlPersist=no",
+      "-o",
       "ServerAliveInterval=15",
       "-o",
       "ServerAliveCountMax=3",
       "zotDebian",
-      "hermes",
-      "gateway",
-      "tickets",
-      "--serve",
+      `sh -c 'PATH="$HOME/.local/bin:$HOME/.hermes/hermes-agent/.hermes/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; exec "$1" gateway tickets --serve' _ 'hermes'`,
     ]);
     expect(spawnedOptions?.stdio).toEqual(["pipe", "pipe", "pipe"]);
     expect(endpoint).toEqual({ host: "127.0.0.1", port: 8642 });

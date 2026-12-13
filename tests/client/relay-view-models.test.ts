@@ -14,6 +14,7 @@ import {
   createInitialGroupRoomState,
   createQuestionDrafts,
   filterWorkersForScope,
+  getSidebarConnectionFallback,
   getStreamAutoRetryKey,
   reduceBotSessionStream,
   reduceGroupRoomStream,
@@ -206,6 +207,64 @@ describe("buildSidebarModel", () => {
     const model = buildSidebarModel(makeSnapshot());
     expect(model.needsYou).toEqual({ totalCount: 0, activeTone: "muted" });
     expect(model.rows.map((row) => row.key)).toEqual(["needs-you"]);
+  });
+
+  it("returns a visible Hermes Bots fallback descriptor only when no bots or groups are present", () => {
+    expect(
+      getSidebarConnectionFallback(
+        buildSidebarModel(
+          makeSnapshot({
+            connection: {
+              kind: "error",
+              message: "hermes: command not found",
+              retryAt: null,
+            },
+          }),
+        ),
+      ),
+    ).toEqual({
+      label: "Hermes Bots",
+      statusText: "offline",
+      tone: "danger",
+    });
+
+    expect(
+      getSidebarConnectionFallback(
+        buildSidebarModel(
+          makeSnapshot({
+            connection: { kind: "connecting", attempt: 1 },
+          }),
+        ),
+      ),
+    ).toEqual({
+      label: "Hermes Bots",
+      statusText: "connecting",
+      tone: "warning",
+    });
+
+    expect(
+      getSidebarConnectionFallback(
+        buildSidebarModel(
+          makeSnapshot({
+            connection: { kind: "connected", connectedAt: "2026-12-13T08:00:00Z" },
+          }),
+        ),
+      ),
+    ).toEqual({
+      label: "Hermes Bots",
+      statusText: "none",
+      tone: "muted",
+    });
+
+    expect(
+      getSidebarConnectionFallback(
+        buildSidebarModel(
+          makeSnapshot({
+            bots: [makeBot()],
+          }),
+        ),
+      ),
+    ).toBeNull();
   });
 });
 

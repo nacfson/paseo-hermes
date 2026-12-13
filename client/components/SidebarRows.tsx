@@ -6,7 +6,9 @@ import type { ConnectionStatus } from "../../shared/types.js";
 import { useRelaySnapshot } from "../hooks/useRelayState.js";
 import {
   buildSidebarModel,
+  getSidebarConnectionFallback,
   type SidebarBotItem,
+  type SidebarConnectionFallback,
   type SidebarGroupItem,
   type SidebarModel,
   type SidebarNeedsYouItem,
@@ -115,6 +117,26 @@ function renderBotTrailing(bot: SidebarBotItem, theme: PluginTheme) {
   return undefined;
 }
 
+function renderFallbackTrailing(
+  fallback: SidebarConnectionFallback,
+  theme: PluginTheme,
+) {
+  const dotColor =
+    fallback.tone === "danger"
+      ? theme.colors.statusDanger
+      : fallback.tone === "warning"
+        ? theme.colors.statusWarning
+        : null;
+  return (
+    <View style={styles.trailingCluster}>
+      {dotColor ? renderStatusDot(dotColor) : null}
+      <Text style={[styles.offlineLabel, { color: theme.colors.foregroundMuted }]}>
+        {fallback.statusText}
+      </Text>
+    </View>
+  );
+}
+
 /** Pinned sidebar header contribution rendering Needs You, Hermes groups, and served/unserved bots. */
 export function HermesSidebarRows({
   host,
@@ -126,26 +148,46 @@ export function HermesSidebarRows({
 
   if (!snapshot) {
     return (
-      <SidebarRow
-        id="needs-you"
-        icon="Bell"
-        label="Needs You"
-        active={currentScreen?.screenId === "needs-you"}
-        onPress={() => openScreen({ screenId: "needs-you", params: {} })}
-        trailing={
-          error ? (
-            renderStatusDot(theme.colors.statusDanger)
-          ) : (
-            <Text style={[styles.offlineLabel, { color: theme.colors.foregroundMuted }]}>
-              ...
-            </Text>
-          )
-        }
-      />
+      <View>
+        <SidebarRow
+          id="needs-you"
+          icon="Bell"
+          label="Needs You"
+          active={currentScreen?.screenId === "needs-you"}
+          onPress={() => openScreen({ screenId: "needs-you", params: {} })}
+          trailing={
+            error ? (
+              renderStatusDot(theme.colors.statusDanger)
+            ) : (
+              <Text style={[styles.offlineLabel, { color: theme.colors.foregroundMuted }]}>
+                ...
+              </Text>
+            )
+          }
+        />
+        <SidebarRow
+          id="hermes-status"
+          icon="Bot"
+          label="Hermes Bots"
+          active={false}
+          onPress={() => openScreen({ screenId: "needs-you", params: {} })}
+          trailing={
+            <View style={styles.trailingCluster}>
+              {error
+                ? renderStatusDot(theme.colors.statusDanger)
+                : renderStatusDot(theme.colors.statusWarning)}
+              <Text style={[styles.offlineLabel, { color: theme.colors.foregroundMuted }]}>
+                {error ? "offline" : "connecting"}
+              </Text>
+            </View>
+          }
+        />
+      </View>
     );
   }
 
   const model = buildSidebarModel(snapshot);
+  const fallback = getSidebarConnectionFallback(model);
 
   return (
     <View>
@@ -157,6 +199,17 @@ export function HermesSidebarRows({
         onPress={() => openScreen({ screenId: "needs-you", params: {} })}
         trailing={renderNeedsYouTrailing(model, theme)}
       />
+
+      {fallback ? (
+        <SidebarRow
+          id="hermes-status"
+          icon="Bot"
+          label={fallback.label}
+          active={false}
+          onPress={() => openScreen({ screenId: "needs-you", params: {} })}
+          trailing={renderFallbackTrailing(fallback, theme)}
+        />
+      ) : null}
 
       {model.groups.length > 0 ? <SidebarSeparator /> : null}
       {model.groups.map((group) => (
@@ -258,7 +311,9 @@ const styles = StyleSheet.create({
 
 export {
   buildSidebarModel,
+  getSidebarConnectionFallback,
   type SidebarBotItem,
+  type SidebarConnectionFallback,
   type SidebarGroupItem,
   type SidebarModel,
   type SidebarNeedsYouItem,
