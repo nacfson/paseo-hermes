@@ -59,6 +59,24 @@ export interface PortTunnelLike {
   close(): Promise<void>;
 }
 
+export interface WebSocketLike {
+  readonly OPEN: number;
+  readonly readyState: number;
+  send(data: string, cb?: (err?: Error) => void): void;
+  close(code?: number, data?: string | Buffer): void;
+  terminate(): void;
+  on(event: "message", listener: (data: RawData, isBinary: boolean) => void): unknown;
+  on(event: "error", listener: (error: Error) => void): unknown;
+  on(event: "close", listener: (code: number, reason: Buffer) => void): unknown;
+  once(event: "open", listener: () => void): unknown;
+  once(event: "error", listener: (error: Error) => void): unknown;
+  once(event: "close", listener: (code: number, reason: Buffer) => void): unknown;
+  off(event: "open", listener: () => void): unknown;
+  off(event: "error", listener: (error: Error) => void): unknown;
+  off(event: "close", listener: (code: number, reason: Buffer) => void): unknown;
+  removeAllListeners(event?: string | symbol): unknown;
+}
+
 export interface HermesGatewayClientOptions {
   readonly createBroker?: (config: HermesClientConfig) => TicketBrokerLike;
   readonly createTunnel?: (
@@ -69,7 +87,7 @@ export interface HermesGatewayClientOptions {
   readonly connectTimeoutMs?: number;
   readonly baseReconnectDelayMs?: number;
   readonly maxReconnectDelayMs?: number;
-  readonly wsFactory?: (url: string, protocols: string[]) => WebSocket;
+  readonly wsFactory?: (url: string, protocols: string[]) => WebSocketLike;
 }
 
 export type HermesGatewayEvent =
@@ -141,7 +159,7 @@ type ClientState =
     }
   | {
       readonly kind: "connected";
-      readonly socket: WebSocket;
+      readonly socket: WebSocketLike;
       readonly endpoint: GatewayEndpointInfo;
       readonly targetHost: string;
       readonly targetPort: number;
@@ -185,18 +203,38 @@ const EventEnvelopeSchema = z.looseObject({
   params: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
-const RawResumeMetadataSchema = z.looseObject({
+const RawResumePromptMetaSchema = z.looseObject({
+  prompt_id: z.string().nullable().optional(),
+  request_id: z.string().nullable().optional(),
   execution_generation: z.number().int().optional(),
-  prompts: z
-    .array(
-      z.looseObject({
-        prompt_id: z.string().nullable().optional(),
-        request_id: z.string().nullable().optional(),
-        execution_generation: z.number().int().optional(),
-      }),
-    )
+});
+
+const RawResumeOpenRequestSchema = z.looseObject({
+  id: z.union([z.string(), z.number()]),
+  method: z.string().optional(),
+  execution_generation: z.number().int().optional(),
+  params: z
+    .looseObject({
+      prompt_id: z.string().nullable().optional(),
+      request_id: z.string().nullable().optional(),
+      execution_generation: z.number().int().optional(),
+    })
     .nullable()
     .optional(),
+});
+
+const RawResumeMetadataSchema = z.looseObject({
+  execution_generation: z.number().int().optional(),
+  info: z
+    .looseObject({
+      execution_generation: z.number().int().optional(),
+    })
+    .nullable()
+    .optional(),
+  prompts: z.array(RawResumePromptMetaSchema).nullable().optional(),
+  pending_approval: RawResumePromptMetaSchema.nullable().optional(),
+  pending_clarify: RawResumePromptMetaSchema.nullable().optional(),
+  open_requests: z.array(RawResumeOpenRequestSchema).nullable().optional(),
 });
 
 function nonEmpty(value: unknown): string | undefined {
@@ -260,7 +298,7 @@ export class HermesGatewayClient {
   private readonly connectTimeoutMs: number;
   private readonly baseReconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
-  private readonly wsFactory: (url: string, protocols: string[]) => WebSocket;
+  private readonly wsFactory: (url: string, protocols: string[]) => WebSocketLike;
 
   private readonly statusListeners = new Set<(status: ConnectionStatus) => void>();
   private readonly eventListeners = new Set<(event: HermesGatewayEvent) => void>();
@@ -279,7 +317,11 @@ export class HermesGatewayClient {
   private tunnel: PortTunnelLike | null = null;
   private endpoint: GatewayEndpointInfo | null = null;
   private httpTarget: { host: string; port: number } | null = null;
-  private activeSocket: WebSocket | null = null;
+  private activeSocket: WebSocketLike | null = null;
+  private inFlightAttempt: {
+    readonly epoch: number;
+    readonly abort: (error: HermesGatewayError) => void;
+  } | null = null;
   private nextRpcId = 1;
   private epoch = 0;
 
@@ -330,7 +372,7 @@ export class HermesGatewayClient {
     if (this.state.kind === "error" && this.state.reconnectTimer) {
       clearTimeout(this.state.reconnectTimer);
     }
-    return this.startConnectAttempt(1, true);
+    return this.startConnectAttempt(1);
   }
 
   /** Tears down WebSocket, SSH tunnel, and ticket broker, cancelling any pending reconnect timers. */
@@ -339,12 +381,13 @@ export class HermesGatewayClient {
     if (this.state.kind === "error" && this.state.reconnectTimer) {
       clearTimeout(this.state.reconnectTimer);
     }
-    this.rejectAllPending(
-      new HermesGatewayError(
-        "disconnected",
-        "Hermes gateway client disconnected",
-      ),
+    const disconnectError = new HermesGatewayError(
+      "disconnected",
+      "Hermes gateway client disconnected",
     );
+    this.abortInFlightAttempt(disconnectError);
+    this.serverRequestIds.clear();
+    this.rejectAllPending(disconnectError);
     this.setState({
       kind: "disconnected",
       status: { kind: "disconnected" },
@@ -358,9 +401,13 @@ export class HermesGatewayClient {
     if (this.state.kind === "error" && this.state.reconnectTimer) {
       clearTimeout(this.state.reconnectTimer);
     }
-    this.rejectAllPending(
-      new HermesGatewayError("reconnecting", "Hermes gateway reconnecting"),
+    const reconnectError = new HermesGatewayError(
+      "reconnecting",
+      "Hermes gateway reconnecting",
     );
+    this.abortInFlightAttempt(reconnectError);
+    this.serverRequestIds.clear();
+    this.rejectAllPending(reconnectError);
     await this.closeTransport();
     if (this.epoch !== myEpoch) {
       throw new HermesGatewayError(
@@ -368,7 +415,7 @@ export class HermesGatewayClient {
         "Hermes gateway client disconnected",
       );
     }
-    return this.startConnectAttempt(1, true);
+    return this.startConnectAttempt(1);
   }
 
   getStatus(): ConnectionStatus {
@@ -478,13 +525,12 @@ export class HermesGatewayClient {
         kind === "approval"
           ? { choice: payload.choice ?? "deny" }
           : { answer: payload.answer ?? "" };
-      socket.send(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: serverRequestId,
-          result: responseResult,
-        }),
-      );
+      const wireFrame = JSON.stringify({
+        jsonrpc: "2.0",
+        id: serverRequestId,
+        result: responseResult,
+      });
+      await this.sendRawFrameOnSocket(socket, wireFrame);
       this.serverRequestIds.delete(reqKey);
       this.promptGenerations.delete(reqKey);
       return;
@@ -590,34 +636,44 @@ export class HermesGatewayClient {
     });
   }
 
-  private startConnectAttempt(
-    attempt: number,
-    rethrowOnFailure: boolean,
-  ): Promise<void> {
-    const myEpoch = this.epoch;
-    const promise = this.performConnect(attempt, myEpoch, rethrowOnFailure);
-    this.setState({
-      kind: "connecting",
-      attempt,
-      promise,
-      status: { kind: "connecting", attempt },
-    });
+  private startConnectAttempt(attempt: number): Promise<void> {
+    const myEpoch = (this.epoch += 1);
+    const promise = this.performConnect(attempt, myEpoch);
+    if (this.epoch === myEpoch) {
+      this.setState({
+        kind: "connecting",
+        attempt,
+        promise,
+        status: { kind: "connecting", attempt },
+      });
+    }
     return promise;
   }
 
-  private async performConnect(
-    attempt: number,
-    myEpoch: number,
-    rethrowOnFailure: boolean,
-  ): Promise<void> {
-    let openedSocket: WebSocket | null = null;
+  private async performConnect(attempt: number, myEpoch: number): Promise<void> {
+    let openedSocket: WebSocketLike | null = null;
+    const abortController = new AbortController();
+    let abortReason: HermesGatewayError | null = null;
+    this.inFlightAttempt = {
+      epoch: myEpoch,
+      abort: (reasonError) => {
+        if (!abortReason) {
+          abortReason = reasonError;
+        }
+        abortController.abort();
+      },
+    };
+
     try {
       const { endpoint, targetHost, targetPort, ticket } =
         await this.prepareTransportAndTicket(myEpoch);
       if (this.epoch !== myEpoch) {
-        throw new HermesGatewayError(
-          "disconnected",
-          "Hermes gateway client disconnected",
+        throw (
+          abortReason ??
+          new HermesGatewayError(
+            "disconnected",
+            "Hermes gateway client disconnected",
+          )
         );
       }
 
@@ -629,12 +685,15 @@ export class HermesGatewayClient {
       openedSocket = socket;
       this.activeSocket = socket;
 
-      await this.waitForSocketOpen(socket, myEpoch);
+      await this.waitForSocketOpen(socket, myEpoch, abortController.signal);
       if (this.epoch !== myEpoch) {
         this.terminateSocket(socket);
-        throw new HermesGatewayError(
-          "disconnected",
-          "Hermes gateway client disconnected",
+        throw (
+          abortReason ??
+          new HermesGatewayError(
+            "disconnected",
+            "Hermes gateway client disconnected",
+          )
         );
       }
 
@@ -644,19 +703,19 @@ export class HermesGatewayClient {
 
       if (this.epoch !== myEpoch) {
         this.terminateSocket(socket);
-        throw new HermesGatewayError(
-          "disconnected",
-          "Hermes gateway client disconnected",
+        throw (
+          abortReason ??
+          new HermesGatewayError(
+            "disconnected",
+            "Hermes gateway client disconnected",
+          )
         );
       }
-      if (socket.readyState !== WebSocket.OPEN) {
-        if (rethrowOnFailure) {
-          throw new HermesGatewayError(
-            "connect_failed",
-            "WebSocket closed during session re-attach",
-          );
-        }
-        return;
+      if (socket.readyState !== socket.OPEN) {
+        throw new HermesGatewayError(
+          "connect_failed",
+          "WebSocket closed during session re-attach",
+        );
       }
 
       this.setState({
@@ -673,24 +732,20 @@ export class HermesGatewayClient {
         this.activeSocket = null;
       }
       if (this.epoch !== myEpoch) {
-        if (rethrowOnFailure) {
-          throw this.toGatewayError("disconnected", error);
-        }
-        return;
+        throw abortReason ?? this.toGatewayError("disconnected", error);
       }
       await this.resetBrokerAndTunnel();
       if (this.epoch !== myEpoch) {
-        if (rethrowOnFailure) {
-          throw this.toGatewayError("disconnected", error);
-        }
-        return;
+        throw abortReason ?? this.toGatewayError("disconnected", error);
       }
       const gatewayError = this.toGatewayError("connect_failed", error);
       if (this.getStatus().kind !== "error") {
         this.scheduleReconnect(attempt, gatewayError.message, myEpoch);
       }
-      if (rethrowOnFailure) {
-        throw gatewayError;
+      throw gatewayError;
+    } finally {
+      if (this.inFlightAttempt?.epoch === myEpoch) {
+        this.inFlightAttempt = null;
       }
     }
   }
@@ -792,25 +847,43 @@ export class HermesGatewayClient {
     };
   }
 
-  private waitForSocketOpen(socket: WebSocket, myEpoch: number): Promise<void> {
-    if (socket.readyState === WebSocket.OPEN) {
+  private waitForSocketOpen(
+    socket: WebSocketLike,
+    myEpoch: number,
+    abortSignal: AbortSignal,
+  ): Promise<void> {
+    if (abortSignal.aborted || this.epoch !== myEpoch) {
+      this.terminateSocket(socket);
+      return Promise.reject(
+        new HermesGatewayError(
+          "disconnected",
+          "Hermes gateway client disconnected",
+        ),
+      );
+    }
+    if (socket.readyState === socket.OPEN) {
       return Promise.resolve();
     }
     return new Promise<void>((resolve, reject) => {
       let settled = false;
       const cleanup = () => {
         clearTimeout(timer);
+        abortSignal.removeEventListener("abort", onAbort);
         socket.off("open", onOpen);
         socket.off("error", onError);
         socket.off("close", onClose);
       };
-      const finishError = (message: string) => {
+      const finishError = (code: string, message: string) => {
         if (settled) {
           return;
         }
         settled = true;
         cleanup();
-        reject(new HermesGatewayError("ws_connect_failed", this.redact(message)));
+        reject(new HermesGatewayError(code, this.redact(message)));
+      };
+      const onAbort = () => {
+        this.terminateSocket(socket);
+        finishError("disconnected", "Hermes gateway connection aborted");
       };
       const onOpen = () => {
         if (settled) {
@@ -830,11 +903,15 @@ export class HermesGatewayClient {
         resolve();
       };
       const onError = (error: Error) => {
-        finishError(`WebSocket connection failed: ${error.message}`);
+        finishError(
+          "ws_connect_failed",
+          `WebSocket connection failed: ${error.message}`,
+        );
       };
       const onClose = (code: number, reason: Buffer) => {
         const detail = reason.toString("utf8").trim();
         finishError(
+          "ws_connect_failed",
           detail
             ? `WebSocket closed during handshake (${code}: ${detail})`
             : `WebSocket closed during handshake (code ${code})`,
@@ -842,17 +919,21 @@ export class HermesGatewayClient {
       };
       const timer = setTimeout(() => {
         this.terminateSocket(socket);
-        finishError("Timed out connecting to Hermes gateway WebSocket");
+        finishError(
+          "ws_connect_failed",
+          "Timed out connecting to Hermes gateway WebSocket",
+        );
       }, this.connectTimeoutMs);
       timer.unref?.();
 
+      abortSignal.addEventListener("abort", onAbort, { once: true });
       socket.once("open", onOpen);
       socket.once("error", onError);
       socket.once("close", onClose);
     });
   }
 
-  private attachLiveSocketHandlers(socket: WebSocket, myEpoch: number): void {
+  private attachLiveSocketHandlers(socket: WebSocketLike, myEpoch: number): void {
     let lastErrorMessage: string | null = null;
 
     socket.on("message", (data) => {
@@ -894,16 +975,15 @@ export class HermesGatewayClient {
     if (this.tunnel !== tunnel || this.state.kind === "disconnected") {
       return;
     }
-    const myEpoch = this.epoch;
+    const currentEpoch = this.epoch;
     this.tunnel = null;
     this.httpTarget = null;
     const socket = this.activeSocket;
     this.activeSocket = null;
+    this.handleLiveTransportDrop(this.redact(tunnelError.message), currentEpoch);
     if (socket) {
-      socket.removeAllListeners();
       this.terminateSocket(socket);
     }
-    this.handleLiveTransportDrop(this.redact(tunnelError.message), myEpoch);
   }
 
   private handleLiveTransportDrop(message: string, myEpoch: number): void {
@@ -913,10 +993,15 @@ export class HermesGatewayClient {
     if (this.state.kind === "error") {
       return;
     }
-    this.rejectAllPending(new HermesGatewayError("disconnected", message));
     const currentAttempt =
       this.state.kind === "connecting" ? this.state.attempt : 1;
-    this.scheduleReconnect(currentAttempt, message, myEpoch);
+    const nextEpoch = (this.epoch += 1);
+    this.serverRequestIds.clear();
+    this.rejectAllPending(new HermesGatewayError("disconnected", message));
+    this.abortInFlightAttempt(
+      new HermesGatewayError("connect_failed", message),
+    );
+    this.scheduleReconnect(currentAttempt, message, nextEpoch);
   }
 
   private scheduleReconnect(
@@ -939,7 +1024,7 @@ export class HermesGatewayClient {
       if (this.epoch !== myEpoch || this.state.kind === "disconnected") {
         return;
       }
-      void this.startConnectAttempt(attempt + 1, false);
+      void this.startConnectAttempt(attempt + 1).catch(() => undefined);
     }, delayMs);
     timer.unref?.();
 
@@ -956,7 +1041,7 @@ export class HermesGatewayClient {
   }
 
   private async reattachWatchedSessions(
-    socket: WebSocket,
+    socket: WebSocketLike,
     myEpoch: number,
   ): Promise<void> {
     const entries = [...this.watchedSessions.values()];
@@ -965,7 +1050,7 @@ export class HermesGatewayClient {
     }
     await Promise.allSettled(
       entries.map(async ({ profile, sessionId }) => {
-        if (this.epoch !== myEpoch || socket.readyState !== WebSocket.OPEN) {
+        if (this.epoch !== myEpoch || socket.readyState !== socket.OPEN) {
           return;
         }
         try {
@@ -1004,7 +1089,7 @@ export class HermesGatewayClient {
             },
           });
         } catch (error) {
-          if (this.epoch !== myEpoch || socket.readyState !== WebSocket.OPEN) {
+          if (this.epoch !== myEpoch || socket.readyState !== socket.OPEN) {
             return;
           }
           const gatewayErr = this.toGatewayError("resume_failed", error);
@@ -1138,6 +1223,9 @@ export class HermesGatewayClient {
       "default";
 
     if (sessionId) {
+      if (eventType === "session.snapshot" || eventType === "snapshot") {
+        this.recordResumeMetadata(fallbackProfile, sessionId, payload);
+      }
       this.updateStreamGeneration(
         fallbackProfile,
         sessionId,
@@ -1349,6 +1437,38 @@ export class HermesGatewayClient {
     });
   }
 
+  private sendRawFrameOnSocket(
+    socket: WebSocketLike,
+    payload: string,
+  ): Promise<void> {
+    if (socket.readyState !== socket.OPEN) {
+      return Promise.reject(
+        new HermesGatewayError(
+          "not_connected",
+          "Hermes gateway WebSocket is not open",
+        ),
+      );
+    }
+    return new Promise<void>((resolve, reject) => {
+      try {
+        socket.send(payload, (error) => {
+          if (error) {
+            reject(
+              new HermesGatewayError(
+                "send_failed",
+                this.redact(`Hermes gateway send failed: ${error.message}`),
+              ),
+            );
+            return;
+          }
+          resolve();
+        });
+      } catch (error) {
+        reject(this.toGatewayError("send_failed", error));
+      }
+    });
+  }
+
   private sendRpc(
     method: string,
     params: Record<string, unknown>,
@@ -1358,11 +1478,11 @@ export class HermesGatewayClient {
   }
 
   private sendRpcOnSocket(
-    socket: WebSocket,
+    socket: WebSocketLike,
     method: string,
     params: Record<string, unknown>,
   ): Promise<unknown> {
-    if (socket.readyState !== WebSocket.OPEN) {
+    if (socket.readyState !== socket.OPEN) {
       return Promise.reject(
         new HermesGatewayError(
           "not_connected",
@@ -1420,10 +1540,10 @@ export class HermesGatewayClient {
     });
   }
 
-  private requireOpenSocket(): WebSocket {
+  private requireOpenSocket(): WebSocketLike {
     if (
       this.state.kind !== "connected" ||
-      this.state.socket.readyState !== WebSocket.OPEN
+      this.state.socket.readyState !== this.state.socket.OPEN
     ) {
       throw new HermesGatewayError(
         "not_connected",
@@ -1431,6 +1551,21 @@ export class HermesGatewayClient {
       );
     }
     return this.state.socket;
+  }
+
+  private setPromptGeneration(
+    profile: string,
+    sessionId: string,
+    promptId: string | undefined,
+    generation: number | undefined,
+  ): void {
+    if (!promptId || typeof generation !== "number") {
+      return;
+    }
+    this.promptGenerations.set(
+      promptKey(profile, sessionId, promptId),
+      generation,
+    );
   }
 
   private recordResumeMetadata(
@@ -1442,20 +1577,57 @@ export class HermesGatewayClient {
     if (!parsed.success) {
       return;
     }
-    if (typeof parsed.data.execution_generation === "number") {
+    const sessionGeneration =
+      parsed.data.execution_generation ??
+      parsed.data.info?.execution_generation;
+    if (typeof sessionGeneration === "number") {
       this.sessionGenerations.set(
         sessionKey(profile, sessionId),
-        parsed.data.execution_generation,
+        sessionGeneration,
       );
     }
+    const recordPrompt = (
+      prompt: z.infer<typeof RawResumePromptMetaSchema>,
+    ) => {
+      this.setPromptGeneration(
+        profile,
+        sessionId,
+        nonEmpty(prompt.prompt_id),
+        prompt.execution_generation,
+      );
+      this.setPromptGeneration(
+        profile,
+        sessionId,
+        nonEmpty(prompt.request_id),
+        prompt.execution_generation,
+      );
+    };
     for (const prompt of parsed.data.prompts ?? []) {
-      const id = nonEmpty(prompt.prompt_id) ?? nonEmpty(prompt.request_id);
-      if (id && typeof prompt.execution_generation === "number") {
-        this.promptGenerations.set(
-          promptKey(profile, sessionId, id),
-          prompt.execution_generation,
-        );
-      }
+      recordPrompt(prompt);
+    }
+    if (parsed.data.pending_approval) {
+      recordPrompt(parsed.data.pending_approval);
+    }
+    if (parsed.data.pending_clarify) {
+      recordPrompt(parsed.data.pending_clarify);
+    }
+    for (const req of parsed.data.open_requests ?? []) {
+      const generation =
+        req.params?.execution_generation ?? req.execution_generation;
+      const reqId = typeof req.id === "number" ? String(req.id) : nonEmpty(req.id);
+      this.setPromptGeneration(profile, sessionId, reqId, generation);
+      this.setPromptGeneration(
+        profile,
+        sessionId,
+        nonEmpty(req.params?.prompt_id),
+        generation,
+      );
+      this.setPromptGeneration(
+        profile,
+        sessionId,
+        nonEmpty(req.params?.request_id),
+        generation,
+      );
     }
   }
 
@@ -1507,6 +1679,12 @@ export class HermesGatewayClient {
     return undefined;
   }
 
+  private abortInFlightAttempt(error: HermesGatewayError): void {
+    const attempt = this.inFlightAttempt;
+    this.inFlightAttempt = null;
+    attempt?.abort(error);
+  }
+
   private rejectAllPending(error: HermesGatewayError): void {
     for (const waiter of this.pendingRpcs.values()) {
       clearTimeout(waiter.timer);
@@ -1516,6 +1694,7 @@ export class HermesGatewayClient {
   }
 
   private async closeTransport(): Promise<void> {
+    this.serverRequestIds.clear();
     const socket = this.activeSocket;
     this.activeSocket = null;
     if (socket) {
@@ -1538,9 +1717,9 @@ export class HermesGatewayClient {
     ]);
   }
 
-  private terminateSocket(socket: WebSocket): void {
+  private terminateSocket(socket: WebSocketLike): void {
     try {
-      if (socket.readyState === WebSocket.OPEN) {
+      if (socket.readyState === socket.OPEN) {
         socket.close(1000, "client disconnect");
       } else {
         socket.terminate();
@@ -1577,23 +1756,45 @@ export class HermesGatewayClient {
     return redactSecrets(text, [...this.mintedSecrets]);
   }
 
+  private redactUnknownValue(
+    value: unknown,
+    seen: WeakSet<object>,
+  ): unknown {
+    if (typeof value === "string") {
+      return this.redact(value);
+    }
+    if (typeof value !== "object" || value === null) {
+      return value;
+    }
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.map((item) => this.redactUnknownValue(item, seen));
+      }
+      const sanitized: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value)) {
+        sanitized[this.redact(key)] = this.redactUnknownValue(entry, seen);
+      }
+      return sanitized;
+    } finally {
+      seen.delete(value);
+    }
+  }
+
   private redactErrorData(
     data: Record<string, unknown> | undefined,
   ): Record<string, unknown> | undefined {
     if (!data) {
       return undefined;
     }
+    const seen = new WeakSet<object>();
+    seen.add(data);
     const sanitized: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(data)) {
-      if (typeof value === "string") {
-        sanitized[key] = this.redact(value);
-      } else if (Array.isArray(value)) {
-        sanitized[key] = value.map((item) =>
-          typeof item === "string" ? this.redact(item) : item,
-        );
-      } else {
-        sanitized[key] = value;
-      }
+      sanitized[this.redact(key)] = this.redactUnknownValue(value, seen);
     }
     return sanitized;
   }

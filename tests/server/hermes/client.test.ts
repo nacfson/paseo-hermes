@@ -1,13 +1,14 @@
+import { EventEmitter } from "node:events";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { describe, expect, it, afterEach } from "vitest";
-import { WebSocketServer, type WebSocket as WsSocket } from "ws";
+import WebSocket, { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { z } from "zod";
 import type { ConnectionStatus } from "../../../shared/types.js";
 import type {
   GatewayEndpointInfo,
   TicketMintResult,
 } from "../../../server/hermes/tickets.js";
-import type { SshTunnelError } from "../../../server/hermes/tunnel.js";
+import { SshTunnelError } from "../../../server/hermes/tunnel.js";
 import {
   HermesGatewayClient,
   HermesGatewayError,
@@ -15,7 +16,17 @@ import {
   type HermesGatewayEvent,
   type PortTunnelLike,
   type TicketBrokerLike,
+  type WebSocketLike,
 } from "../../../server/hermes/client.js";
+
+class MockRpcError extends Error {
+  readonly data?: Record<string, unknown>;
+
+  constructor(message: string, data?: Record<string, unknown>) {
+    super(message);
+    this.data = data;
+  }
+}
 
 interface RecordedHttpCall {
   readonly method: string;
@@ -36,6 +47,7 @@ interface MockGatewayHarness {
   readonly wsUpgradeProtocols: string[][];
   readonly wsUpgradeOrigins: Array<string | string[] | undefined>;
   readonly rpcCalls: RecordedRpcCall[];
+  readonly clientResponses: Array<{ id: string | number; result?: unknown }>;
   readonly activeSockets: Set<WsSocket>;
   setHttpHandler(
     handler: (
@@ -62,11 +74,17 @@ const IncomingRpcSchema = z.object({
   params: z.record(z.string(), z.unknown()).optional(),
 });
 
+const IncomingClientResponseSchema = z.looseObject({
+  id: z.union([z.string(), z.number()]),
+  result: z.unknown().optional(),
+});
+
 async function createMockGatewayHarness(): Promise<MockGatewayHarness> {
   const httpCalls: RecordedHttpCall[] = [];
   const wsUpgradeProtocols: string[][] = [];
   const wsUpgradeOrigins: Array<string | string[] | undefined> = [];
   const rpcCalls: RecordedRpcCall[] = [];
+  const clientResponses: Array<{ id: string | number; result?: unknown }> = [];
   const activeSockets = new Set<WsSocket>();
 
   let customHttpHandler:
@@ -117,6 +135,13 @@ async function createMockGatewayHarness(): Promise<MockGatewayHarness> {
       const parsedJson: unknown = JSON.parse(raw.toString());
       const parsed = IncomingRpcSchema.safeParse(parsedJson);
       if (!parsed.success) {
+        const respParsed = IncomingClientResponseSchema.safeParse(parsedJson);
+        if (respParsed.success) {
+          clientResponses.push({
+            id: respParsed.data.id,
+            result: respParsed.data.result,
+          });
+        }
         return;
       }
       const { id, method } = parsed.data;
@@ -141,6 +166,9 @@ async function createMockGatewayHarness(): Promise<MockGatewayHarness> {
                     code: 4001,
                     message:
                       error instanceof Error ? error.message : String(error),
+                    ...(error instanceof MockRpcError && error.data
+                      ? { data: error.data }
+                      : {}),
                   },
                 }),
               );
@@ -167,6 +195,7 @@ async function createMockGatewayHarness(): Promise<MockGatewayHarness> {
     wsUpgradeProtocols,
     wsUpgradeOrigins,
     rpcCalls,
+    clientResponses,
     activeSockets,
     setHttpHandler(handler) {
       customHttpHandler = handler;
@@ -1027,5 +1056,413 @@ describe("HermesGatewayClient", () => {
     await abortingClient.disconnect();
     await expect(pendingConnect).rejects.toBeInstanceOf(HermesGatewayError);
     expect(abortingClient.getStatus()).toEqual({ kind: "disconnected" });
+  });
+
+  it("clears stale serverRequestIds across WS disconnect and reports socket.send failures in respondPrompt", async () => {
+    const gateway = await createMockGatewayHarness();
+    cleanups.push(() => gateway.close());
+
+    gateway.setRpcHandler((method) => {
+      if (method === "session.resume") {
+        return {
+          session_id: "sess-1",
+          revision: 1,
+          execution_generation: 3,
+          running: false,
+          messages: [],
+          prompts: [
+            {
+              kind: "clarify",
+              prompt_id: "srq-42",
+              execution_generation: 3,
+              question: "Continue?",
+            },
+          ],
+        };
+      }
+      return { status: "resolved", prompt_id: "srq-42" };
+    });
+
+    const broker = new FakeBroker({ host: "127.0.0.1", port: gateway.port });
+    const client = new HermesGatewayClient(
+      { connectionId: "zotDebian", mode: "local", sshHost: "zotDebian" },
+      {
+        createBroker: () => broker,
+        baseReconnectDelayMs: 15,
+        maxReconnectDelayMs: 30,
+      },
+    );
+    cleanups.push(() => client.disconnect());
+
+    await client.connect();
+    await client.resumeSession("poteto", "sess-1");
+
+    gateway.broadcastJson({
+      jsonrpc: "2.0",
+      id: "srq-42",
+      method: "clarify",
+      params: {
+        session_id: "sess-1",
+        prompt_id: "srq-42",
+        question: "Continue?",
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    gateway.terminateAllSockets();
+
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("Timed out waiting for reconnect")),
+        2000,
+      );
+      const stop = client.onStatus((status) => {
+        if (status.kind === "connected") {
+          clearTimeout(timeout);
+          stop();
+          resolve();
+        }
+      });
+    });
+
+    await client.respondPrompt("poteto", "sess-1", "srq-42", "clarify", {
+      answer: "yes",
+    });
+
+    expect(gateway.clientResponses).toEqual([]);
+    const clarifyCall = gateway.rpcCalls.find(
+      (c) => c.method === "clarify.respond",
+    );
+    expect(clarifyCall?.params).toEqual({
+      profile: "poteto",
+      session_id: "sess-1",
+      prompt_id: "srq-42",
+      execution_generation: 3,
+      answer: "yes",
+    });
+
+    await client.disconnect();
+
+    class FailingSendSocket extends EventEmitter implements WebSocketLike {
+      readonly CONNECTING = 0;
+      readonly OPEN = 1;
+      readonly CLOSING = 2;
+      readonly CLOSED = 3;
+      readyState = 1;
+      failNextSend = true;
+      readonly sentFrames: string[] = [];
+      send(data: string, cb?: (err?: Error) => void): void {
+        if (this.failNextSend) {
+          this.failNextSend = false;
+          cb?.(new Error("broken pipe"));
+          return;
+        }
+        this.sentFrames.push(data);
+        cb?.();
+      }
+      close(): void {
+        this.readyState = 3;
+        this.emit("close", 1000, Buffer.alloc(0));
+      }
+      terminate(): void {
+        this.readyState = 3;
+        this.emit("close", 1006, Buffer.alloc(0));
+      }
+    }
+    const fakeSocket = new FailingSendSocket();
+    const failSendClient = new HermesGatewayClient(
+      { connectionId: "zotDebian", mode: "local", sshHost: "zotDebian" },
+      {
+        createBroker: () => broker,
+        wsFactory: () => fakeSocket,
+      },
+    );
+    await failSendClient.connect();
+    fakeSocket.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: "srq-99",
+          method: "approval",
+          params: {
+            profile: "poteto",
+            session_id: "sess-fail",
+            prompt_id: "srq-99",
+            command: "ls",
+          },
+        }),
+      ),
+    );
+    await expect(
+      failSendClient.respondPrompt("poteto", "sess-fail", "srq-99", "approval", {
+        choice: "once",
+      }),
+    ).rejects.toThrow("broken pipe");
+    await failSendClient.respondPrompt("poteto", "sess-fail", "srq-99", "approval", {
+      choice: "once",
+    });
+    expect(fakeSocket.sentFrames).toHaveLength(1);
+    expect(JSON.parse(fakeSocket.sentFrames[0] ?? "")).toEqual({
+      jsonrpc: "2.0",
+      id: "srq-99",
+      result: { choice: "once" },
+    });
+    await failSendClient.disconnect();
+  });
+
+  it("handles tunnel exit during waitForSocketOpen without stalling or clobbering the recovered connection", async () => {
+    const gateway = await createMockGatewayHarness();
+    cleanups.push(() => gateway.close());
+    gateway.setRpcHandler((method) =>
+      method === "groups.list" ? { rooms: [] } : {},
+    );
+
+    const broker = new FakeBroker({ host: "127.0.0.1", port: 8642 });
+    const tunnels: FakeTunnel[] = [];
+    let socketDialCount = 0;
+
+    class StalledFirstSocket extends EventEmitter implements WebSocketLike {
+      readonly CONNECTING = 0;
+      readonly OPEN = 1;
+      readonly CLOSING = 2;
+      readonly CLOSED = 3;
+      readyState = 0;
+      send(_data: string, cb?: (err?: Error) => void): void {
+        cb?.();
+      }
+      close(): void {
+        this.readyState = 3;
+        this.emit("close", 1000, Buffer.alloc(0));
+      }
+      terminate(): void {
+        this.readyState = 3;
+        this.emit("close", 1006, Buffer.alloc(0));
+      }
+    }
+    const stalledFirstSocket = new StalledFirstSocket();
+
+    const client = new HermesGatewayClient(
+      { connectionId: "zotDebian", mode: "ssh", sshHost: "zotDebian" },
+      {
+        createBroker: () => broker,
+        createTunnel: (_cfg, onExit) => {
+          const t = new FakeTunnel(gateway.port, onExit);
+          tunnels.push(t);
+          return t;
+        },
+        baseReconnectDelayMs: 15,
+        maxReconnectDelayMs: 30,
+        connectTimeoutMs: 500,
+        wsFactory: (url, protocols) => {
+          socketDialCount += 1;
+          if (socketDialCount === 1) {
+            queueMicrotask(() => {
+              tunnels[0]?.triggerUnexpectedExit(
+                new SshTunnelError("tunnel_exited", "SSH exited mid-handshake"),
+              );
+            });
+            return stalledFirstSocket;
+          }
+          return new WebSocket(url, protocols);
+        },
+      },
+    );
+    cleanups.push(() => client.disconnect());
+
+    const startedAt = Date.now();
+    await expect(client.connect()).rejects.toBeInstanceOf(HermesGatewayError);
+    expect(Date.now() - startedAt).toBeLessThan(250);
+
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("Timed out waiting for recovered connection")),
+        2000,
+      );
+      const stop = client.onStatus((status) => {
+        if (status.kind === "connected") {
+          clearTimeout(timeout);
+          stop();
+          resolve();
+        }
+      });
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(tunnels).toHaveLength(2);
+    expect(tunnels[1].closeCount).toBe(0);
+    expect(client.getStatus().kind).toBe("connected");
+    await expect(client.listGroups()).resolves.toEqual([]);
+  });
+
+  it("rejects connect() when joining a failing background reconnect attempt", async () => {
+    const gateway = await createMockGatewayHarness();
+    cleanups.push(() => gateway.close());
+
+    let releaseSlowMint: () => void = () => undefined;
+    let mintCount = 0;
+    const broker: TicketBrokerLike = {
+      start: async () => ({ host: "127.0.0.1", port: gateway.port }),
+      mintInteractive: async () => {
+        mintCount += 1;
+        if (mintCount === 2) {
+          await new Promise<void>((resolve) => {
+            releaseSlowMint = resolve;
+          });
+          throw new Error("background retry mint failed");
+        }
+        return { ticket: `tkt-${mintCount}`, expiresInSeconds: 60 };
+      },
+      mintHttp: async () => ({ ticket: "tkt-http", expiresInSeconds: 60 }),
+      close: async () => {
+        releaseSlowMint();
+      },
+    };
+
+    const client = new HermesGatewayClient(
+      { connectionId: "local", mode: "local", sshHost: "" },
+      {
+        createBroker: () => broker,
+        baseReconnectDelayMs: 15,
+        maxReconnectDelayMs: 30,
+      },
+    );
+    cleanups.push(() => client.disconnect());
+
+    await client.connect();
+
+    const retryConnecting = new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("Timed out waiting for background retry")),
+        2000,
+      );
+      let sawError = false;
+      const stop = client.onStatus((status) => {
+        if (status.kind === "error") {
+          sawError = true;
+        } else if (sawError && status.kind === "connecting") {
+          clearTimeout(timeout);
+          stop();
+          resolve();
+        }
+      });
+    });
+
+    gateway.terminateAllSockets();
+    await retryConnecting;
+
+    const joinedConnect = client.connect();
+    releaseSlowMint();
+
+    await expect(joinedConnect).rejects.toBeInstanceOf(HermesGatewayError);
+    expect(client.getStatus().kind).toBe("error");
+  });
+
+  it("recursively scrubs minted tickets from nested objects and arrays inside JSON-RPC error.data", async () => {
+    const gateway = await createMockGatewayHarness();
+    cleanups.push(() => gateway.close());
+
+    const broker = new FakeBroker({ host: "127.0.0.1", port: gateway.port });
+    gateway.setRpcHandler(() => {
+      throw new MockRpcError("nested leak tkt-ws-1", {
+        reason: "invalid_request",
+        details: {
+          headers: ["sec-websocket-protocol: tkt-ws-1"],
+          nested: [{ token: "tkt-ws-1", ok: false }],
+        },
+      });
+    });
+
+    const client = new HermesGatewayClient(
+      { connectionId: "local", mode: "local", sshHost: "" },
+      { createBroker: () => broker },
+    );
+    cleanups.push(() => client.disconnect());
+
+    await client.connect();
+    const caught = await client.listGroups().catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(HermesGatewayError);
+    if (caught instanceof HermesGatewayError) {
+      const serialized = JSON.stringify(caught.data);
+      expect(serialized).not.toContain("tkt-ws-1");
+      expect(serialized).toContain("[REDACTED]");
+    }
+  });
+
+  it("resolves execution_generation from info, pending_approval, pending_clarify, and open_requests on session.resume", async () => {
+    const gateway = await createMockGatewayHarness();
+    cleanups.push(() => gateway.close());
+
+    const broker = new FakeBroker({ host: "127.0.0.1", port: gateway.port });
+    gateway.setRpcHandler((method, params) => {
+      if (method === "session.resume") {
+        if (params.session_id === "s-info") {
+          return {
+            session_id: "s-info",
+            info: { execution_generation: 4 },
+            prompts: [{ kind: "approval", prompt_id: "ap-info", command: "ls" }],
+          };
+        }
+        if (params.session_id === "s-legacy") {
+          return {
+            session_id: "s-legacy",
+            pending_approval: {
+              request_id: "ap-leg",
+              execution_generation: 5,
+              command: "pwd",
+            },
+            pending_clarify: {
+              prompt_id: "cl-leg",
+              execution_generation: 6,
+              question: "Which env?",
+            },
+            open_requests: [
+              {
+                id: "cl-open",
+                method: "clarify",
+                params: {
+                  question: "Confirm?",
+                  execution_generation: 7,
+                },
+              },
+            ],
+          };
+        }
+      }
+      return { status: "resolved" };
+    });
+
+    const client = new HermesGatewayClient(
+      { connectionId: "zotDebian", mode: "local", sshHost: "zotDebian" },
+      { createBroker: () => broker },
+    );
+    cleanups.push(() => client.disconnect());
+
+    await client.connect();
+    await client.resumeSession("poteto", "s-info");
+    await client.resumeSession("poteto", "s-legacy");
+
+    await client.respondPrompt("poteto", "s-info", "ap-info", "approval", {
+      choice: "once",
+    });
+    await client.respondPrompt("poteto", "s-legacy", "ap-leg", "approval", {
+      choice: "once",
+    });
+    await client.respondPrompt("poteto", "s-legacy", "cl-leg", "clarify", {
+      answer: "prod",
+    });
+    await client.respondPrompt("poteto", "s-legacy", "cl-open", "clarify", {
+      answer: "yes",
+    });
+
+    const respondCalls = gateway.rpcCalls.filter(
+      (c) => c.method === "approval.respond" || c.method === "clarify.respond",
+    );
+    expect(respondCalls.map((c) => [c.params.prompt_id, c.params.execution_generation])).toEqual([
+      ["ap-info", 4],
+      ["ap-leg", 5],
+      ["cl-leg", 6],
+      ["cl-open", 7],
+    ]);
   });
 });
