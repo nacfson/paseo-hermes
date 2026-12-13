@@ -12,9 +12,11 @@ import type {
 import {
   buildBotTimelineItems,
   buildGroupTimelineItems,
+  collectUnrenderedGroupApprovals,
   DEFAULT_TIMELINE_WINDOW_SIZE,
   sliceTimelineWindow,
   type ToolClusterItem,
+  ungroupLeadingTimelineItem,
 } from "../models/chat-timeline.js";
 import type {
   GroupApprovalItem,
@@ -261,21 +263,23 @@ function UserMessageBubble({
   readonly mentions?: readonly string[];
   readonly theme: PluginTheme;
 }) {
-  const showMeta = !grouped && (Boolean(senderLabel) || Boolean(clockLabel) || (mentions && mentions.length > 0));
+  const hasMentions = Boolean(mentions && mentions.length > 0);
+  const showMeta =
+    (!grouped && (Boolean(senderLabel) || Boolean(clockLabel))) || hasMentions;
 
   return (
     <View style={styles.userRow}>
       {showMeta ? (
         <View style={styles.userMetaRow}>
-          {mentions && mentions.length > 0 ? (
+          {hasMentions && mentions ? (
             <MentionTags mentions={mentions} theme={theme} />
           ) : null}
-          {senderLabel ? (
+          {!grouped && senderLabel ? (
             <Text style={[styles.metaLabel, { color: theme.colors.foregroundMuted }]}>
               {senderLabel}
             </Text>
           ) : null}
-          {clockLabel ? (
+          {!grouped && clockLabel ? (
             <Text style={[styles.clockText, { color: theme.colors.foregroundMuted }]}>
               {clockLabel}
             </Text>
@@ -512,10 +516,13 @@ export function BotTimelineFeed({
     () => buildBotTimelineItems(messages),
     [messages],
   );
-  const { visibleItems, hiddenCount } = useMemo(
-    () => sliceTimelineWindow(timelineItems, visibleCount),
-    [timelineItems, visibleCount],
-  );
+  const { visibleItems, hiddenCount } = useMemo(() => {
+    const sliced = sliceTimelineWindow(timelineItems, visibleCount);
+    return {
+      visibleItems: ungroupLeadingTimelineItem(sliced.visibleItems),
+      hiddenCount: sliced.hiddenCount,
+    };
+  }, [timelineItems, visibleCount]);
 
   function toggleCluster(clusterId: string) {
     setExpandedToolClusterIds((prev) => {
@@ -759,12 +766,26 @@ export function GroupTimelineFeed({
     () => buildGroupTimelineItems(entries, inlineApprovalsById),
     [entries, inlineApprovalsById],
   );
-  const { visibleItems, hiddenCount } = useMemo(
-    () => sliceTimelineWindow(timelineItems, visibleCount),
-    [timelineItems, visibleCount],
+  const { visibleItems, hiddenCount } = useMemo(() => {
+    const sliced = sliceTimelineWindow(timelineItems, visibleCount);
+    return {
+      visibleItems: ungroupLeadingTimelineItem(sliced.visibleItems),
+      hiddenCount: sliced.hiddenCount,
+    };
+  }, [timelineItems, visibleCount]);
+
+  const unrenderedApprovals = useMemo(
+    () =>
+      collectUnrenderedGroupApprovals(
+        visibleItems,
+        inlineApprovalsById,
+        trailingApprovals,
+      ),
+    [visibleItems, inlineApprovalsById, trailingApprovals],
   );
 
   const trailingItems: NeedsYouItem[] = [
+    ...unrenderedApprovals,
     ...trailingApprovals,
     ...(escalation ? [escalation] : []),
     ...inlineDecisions,

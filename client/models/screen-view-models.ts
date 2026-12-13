@@ -182,7 +182,7 @@ export function formatSessionDisplayTitle(session: BotSessionSummary): string {
   return session.sessionId;
 }
 
-/** Filters bot sessions case-insensitively against title, canonical label, or preview. */
+/** Filters bot sessions case-insensitively against title, canonical label, preview, or sessionId. */
 export function filterBotSessions(
   sessions: readonly BotSessionSummary[],
   query: string,
@@ -195,7 +195,8 @@ export function filterBotSessions(
     const titleMatch = session.title.toLowerCase().includes(needle);
     const canonicalMatch = session.isCanonicalBotChat && "bot chat".includes(needle);
     const previewMatch = (session.preview ?? "").toLowerCase().includes(needle);
-    return titleMatch || canonicalMatch || previewMatch;
+    const sessionIdMatch = session.sessionId.toLowerCase().includes(needle);
+    return titleMatch || canonicalMatch || previewMatch || sessionIdMatch;
   });
 }
 

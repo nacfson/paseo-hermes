@@ -74,6 +74,13 @@ function findFirstAlphanumeric(value: string | null | undefined): string | null 
   return match ? match[0].toUpperCase() : null;
 }
 
+function resolveDisplayLabel(
+  title: string | null | undefined,
+  profile: string | null | undefined,
+): string {
+  return title?.trim() || profile?.trim() || "Bot";
+}
+
 /** Returns the uppercase first alphanumeric character from `title` or `profile`, falling back to `"B"`. */
 export function getAvatarInitial(
   title: string | null | undefined,
@@ -195,7 +202,7 @@ function AvatarCircle({
   const [failedUri, setFailedUri] = useState<string | null>(null);
   const showImage = normalizedUri !== null && failedUri !== normalizedUri;
 
-  const displayLabel = title?.trim() || profile.trim() || "Bot";
+  const displayLabel = resolveDisplayLabel(title, profile);
   const initial = getAvatarInitial(title, profile);
   const fontSize = Math.max(8, Math.round(size * 0.46));
   const dotSize = Math.max(6, Math.round(size * 0.3));
@@ -438,11 +445,11 @@ export function getBotIconComponent(
   input: BotIconInput,
 ): ComponentType<PluginIconProps> {
   const normalizedUri = normalizeAvatarUri(input.avatarDataUrl);
-  const initial = getAvatarInitial(input.title, input.profile);
+  const displayLabel = resolveDisplayLabel(input.title, input.profile);
   const cacheKey = JSON.stringify([
     "bot",
     input.profile,
-    initial,
+    displayLabel,
     normalizedUri ?? "",
     input.surfaceColor,
     input.borderColor,
@@ -516,16 +523,16 @@ export function getGroupIconComponent(
 
   const first = resolveMemberDisplay(pair[0], input.botsByProfile);
   const second = resolveMemberDisplay(pair[1], input.botsByProfile);
-  const firstInitial = getAvatarInitial(first.title, first.profile);
-  const secondInitial = getAvatarInitial(second.title, second.profile);
+  const firstDisplayLabel = resolveDisplayLabel(first.title, first.profile);
+  const secondDisplayLabel = resolveDisplayLabel(second.title, second.profile);
 
   const pairKey = JSON.stringify([
     "group:2",
     first.profile,
-    firstInitial,
+    firstDisplayLabel,
     first.avatarDataUrl ?? "",
     second.profile,
-    secondInitial,
+    secondDisplayLabel,
     second.avatarDataUrl ?? "",
     input.surfaceColor,
     input.borderColor,

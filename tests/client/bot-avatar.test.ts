@@ -167,6 +167,30 @@ describe("BotAvatar helpers and bounded icon cache", () => {
     });
     expect(changedColor).not.toBe(first);
 
+    const trimmedSameTitle = getBotIconComponent({
+      profile: "poteto",
+      title: "  Poteto  ",
+      avatarDataUrl: "data:image/png;base64,AAA",
+      ...COLORS,
+    });
+    expect(trimmedSameTitle).toBe(first);
+
+    const renamedSameInitial = getBotIconComponent({
+      profile: "poteto",
+      title: "Poteto Prime",
+      avatarDataUrl: "data:image/png;base64,AAA",
+      ...COLORS,
+    });
+    expect(renamedSameInitial).not.toBe(first);
+    const renderedRenamed = invokeIconComponent(renamedSameInitial, {
+      size: 18,
+      color: "#ffffff",
+    });
+    expect(isValidElement(renderedRenamed)).toBe(true);
+    if (isValidElement<{ title?: string }>(renderedRenamed)) {
+      expect(renderedRenamed.props.title).toBe("Poteto Prime");
+    }
+
     const renderedWithImage = invokeIconComponent(first, {
       size: 18,
       color: "#ffffff",
@@ -232,6 +256,25 @@ describe("BotAvatar helpers and bounded icon cache", () => {
       ...COLORS,
     });
     expect(pairUpdated).not.toBe(pairA);
+
+    const mapRenamedSameInitial = buildBotsByProfileMap([
+      makeBot({ profile: "poteto", title: "Poteto Prime", avatarDataUrl: "data:image/png;base64,p1" }),
+      makeBot({ profile: "pr-bot", title: "PR Bot", avatarDataUrl: "data:image/png;base64,p2" }),
+    ]);
+    const pairRenamed = getGroupIconComponent({
+      members: ["poteto", "pr-bot"],
+      botsByProfile: mapRenamedSameInitial,
+      ...COLORS,
+    });
+    expect(pairRenamed).not.toBe(pairA);
+    const renderedPairRenamed = invokeIconComponent(pairRenamed, {
+      size: 18,
+      color: "#abc",
+    });
+    expect(isValidElement(renderedPairRenamed)).toBe(true);
+    if (isValidElement<{ first?: { title: string } }>(renderedPairRenamed)) {
+      expect(renderedPairRenamed.props.first?.title).toBe("Poteto Prime");
+    }
 
     const emptyGroupIcon = getGroupIconComponent({
       members: [],

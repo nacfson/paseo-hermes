@@ -3416,4 +3416,258 @@ describe("index.server.ts createServerPlugin", () => {
 
     await cleanup();
   });
+
+  it("formats system group message previews without an @ prefix", async () => {
+    const paseo = createMockPaseoApi();
+    const serverHarness = createMockServerContext(paseo.api);
+    const createdClients: FakeHermesClientController[] = [];
+
+    const cleanup = createServerPlugin(serverHarness.server, {
+      refreshIntervalMs: 0,
+      createHermesClient: (config) => {
+        const fake = createFakeHermesClient(config);
+        fake.setGroupLog("rm1", {
+          entries: [
+            {
+              id: "e-sys",
+              roomId: "rm1",
+              seq: 1,
+              kind: "message",
+              sender: "system",
+              senderRole: "system",
+              text: "Poteto joined the room",
+              mentions: [],
+              isUserEscalation: false,
+              createdAt: "2026-12-13T08:01:00.000Z",
+            },
+          ],
+          approvals: [],
+          escalation: null,
+        });
+        createdClients.push(fake);
+        return fake.client;
+      },
+    });
+
+    await vi.waitFor(async () => {
+      const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(snap.groups[0]?.preview).toBe("Poteto joined the room");
+    });
+
+    createdClients[0]?.setGroupLog("rm1", {
+      entries: [
+        {
+          id: "e-sys-named",
+          roomId: "rm1",
+          seq: 2,
+          kind: "message",
+          sender: "Hermes",
+          senderRole: "system",
+          text: "Room topic updated",
+          mentions: [],
+          isUserEscalation: false,
+          createdAt: "2026-12-13T08:02:00.000Z",
+        },
+      ],
+      approvals: [],
+      escalation: null,
+    });
+    createdClients[0]?.emitEvent({ kind: "groups_changed", roomIds: ["rm1"] });
+
+    await vi.waitFor(async () => {
+      const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(snap.groups[0]?.preview).toBe("Hermes: Room topic updated");
+      expect(snap.groups[0]?.preview?.startsWith("@")).toBe(false);
+    });
+
+    await cleanup();
+  });
+
+  it("treats an empty listSessions response as authoritative while preserving bot.sessions fallback on failure", async () => {
+    const paseo = createMockPaseoApi();
+    const serverHarness = createMockServerContext(paseo.api);
+    const createdClients: FakeHermesClientController[] = [];
+    let shouldFailListSessions = false;
+
+    const cleanup = createServerPlugin(serverHarness.server, {
+      refreshIntervalMs: 0,
+      createHermesClient: (config) => {
+        const fake = createFakeHermesClient(config);
+        fake.setBots([
+          {
+            connectionId: config.connectionId,
+            profile: "poteto",
+            title: "Poteto",
+            served: true,
+            canonicalSessionId: "bot-chat-poteto",
+            isRunning: false,
+            unreadCount: 0,
+            waitingCount: 0,
+            sessions: [
+              {
+                connectionId: config.connectionId,
+                profile: "poteto",
+                sessionId: "bot-chat-poteto",
+                title: "Bot Chat",
+                isCanonicalBotChat: true,
+                updatedAt: "2026-12-13T08:00:00.000Z",
+                isRunning: false,
+                unreadCount: 0,
+              },
+              {
+                connectionId: config.connectionId,
+                profile: "poteto",
+                sessionId: "stale-oneshot",
+                title: "Stale thread",
+                isCanonicalBotChat: false,
+                updatedAt: "2026-12-13T07:50:00.000Z",
+                isRunning: false,
+                unreadCount: 0,
+              },
+            ],
+          },
+        ]);
+        fake.client.listSessions = async () => {
+          if (shouldFailListSessions) {
+            throw new Error("listSessions unavailable");
+          }
+          return [];
+        };
+        createdClients.push(fake);
+        return fake.client;
+      },
+    });
+
+    await vi.waitFor(async () => {
+      const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(snap.bots).toHaveLength(1);
+      expect(snap.bots[0]?.sessions.map((s) => s.sessionId)).toEqual(["bot-chat-poteto"]);
+    });
+
+    shouldFailListSessions = true;
+    createdClients[0]?.emitEvent({ kind: "sessions_changed", profiles: ["poteto"] });
+    await vi.waitFor(async () => {
+      const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(snap.bots[0]?.sessions.map((s) => s.sessionId)).toEqual([
+        "bot-chat-poteto",
+        "stale-oneshot",
+      ]);
+    });
+
+    await cleanup();
+  });
+
+  it("drops stale slow bot and group refreshes behind newer event-driven refreshes", async () => {
+    const paseo = createMockPaseoApi();
+    const serverHarness = createMockServerContext(paseo.api);
+    const createdClients: FakeHermesClientController[] = [];
+
+    let releaseSlowProfiles!: () => void;
+    const slowProfilesGate = new Promise<void>((resolve) => {
+      releaseSlowProfiles = resolve;
+    });
+    let releaseSlowGroups!: () => void;
+    const slowGroupsGate = new Promise<void>((resolve) => {
+      releaseSlowGroups = resolve;
+    });
+    let profileCalls = 0;
+    let groupCalls = 0;
+
+    const cleanup = createServerPlugin(serverHarness.server, {
+      refreshIntervalMs: 0,
+      createHermesClient: (config) => {
+        const fake = createFakeHermesClient(config);
+        fake.client.listProfiles = async () => {
+          profileCalls += 1;
+          const call = profileCalls;
+          if (call === 1) {
+            await slowProfilesGate;
+            return [
+              {
+                connectionId: config.connectionId,
+                profile: "poteto",
+                title: "Stale Poteto",
+                served: false,
+                canonicalSessionId: null,
+                isRunning: false,
+                unreadCount: 0,
+                waitingCount: 0,
+                sessions: [],
+              },
+            ];
+          }
+          return [
+            {
+              connectionId: config.connectionId,
+              profile: "poteto",
+              title: "Fresh Poteto",
+              served: false,
+              canonicalSessionId: null,
+              isRunning: false,
+              unreadCount: 0,
+              waitingCount: 0,
+              sessions: [],
+            },
+          ];
+        };
+        fake.client.listGroups = async () => {
+          groupCalls += 1;
+          const call = groupCalls;
+          if (call === 1) {
+            await slowGroupsGate;
+            return [
+              {
+                connectionId: config.connectionId,
+                roomId: "rm1",
+                name: "stale-room",
+                members: ["poteto"],
+                isRunning: false,
+                unreadCount: 0,
+                waitingCount: 0,
+                updatedAt: "2026-12-13T08:00:00.000Z",
+              },
+            ];
+          }
+          return [
+            {
+              connectionId: config.connectionId,
+              roomId: "rm1",
+              name: "fresh-room",
+              members: ["poteto", "pr-bot"],
+              isRunning: true,
+              unreadCount: 0,
+              waitingCount: 0,
+              updatedAt: "2026-12-13T08:05:00.000Z",
+            },
+          ];
+        };
+        createdClients.push(fake);
+        return fake.client;
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(profileCalls).toBe(1);
+      expect(groupCalls).toBe(1);
+    });
+
+    createdClients[0]?.emitEvent({ kind: "sessions_changed", profiles: ["poteto"] });
+    createdClients[0]?.emitEvent({ kind: "groups_changed", roomIds: ["rm1"] });
+
+    await vi.waitFor(async () => {
+      const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(snap.bots[0]?.title).toBe("Fresh Poteto");
+      expect(snap.groups[0]?.name).toBe("fresh-room");
+    });
+
+    releaseSlowProfiles();
+    releaseSlowGroups();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const finalSnap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+    expect(finalSnap.bots[0]?.title).toBe("Fresh Poteto");
+    expect(finalSnap.groups[0]?.name).toBe("fresh-room");
+
+    await cleanup();
+  });
 });

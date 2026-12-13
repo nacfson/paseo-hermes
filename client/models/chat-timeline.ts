@@ -426,3 +426,67 @@ export function sliceTimelineWindow<T>(
     hiddenCount: start,
   };
 }
+
+/** Clears `grouped` on the first visible timeline item so sliced heads keep their avatar, sender, and clock header. */
+export function ungroupLeadingTimelineItem(
+  items: readonly BotTimelineItem[],
+): readonly BotTimelineItem[];
+export function ungroupLeadingTimelineItem(
+  items: readonly GroupTimelineItem[],
+): readonly GroupTimelineItem[];
+export function ungroupLeadingTimelineItem(
+  items: readonly (BotTimelineItem | GroupTimelineItem)[],
+): readonly (BotTimelineItem | GroupTimelineItem)[] {
+  const first = items[0];
+  if (!first) {
+    return items;
+  }
+  switch (first.kind) {
+    case "message":
+    case "entry":
+      if (!first.grouped) {
+        return items;
+      }
+      return [{ ...first, grouped: false }, ...items.slice(1)];
+    case "date_divider":
+    case "tool_cluster":
+      return items;
+    default: {
+      const _exhaustive: never = first;
+      return _exhaustive;
+    }
+  }
+}
+
+/** Collects unresolved inline group approvals clipped outside `visibleItems` and not already in `trailingApprovals`. */
+export function collectUnrenderedGroupApprovals(
+  visibleItems: readonly GroupTimelineItem[],
+  inlineApprovalsById: ReadonlyMap<string, GroupApprovalItem>,
+  trailingApprovals: readonly GroupApprovalItem[],
+): GroupApprovalItem[] {
+  if (inlineApprovalsById.size === 0) {
+    return [];
+  }
+  const renderedApprovalIds = new Set<string>();
+  for (const item of visibleItems) {
+    if (
+      item.kind === "entry" &&
+      item.entry.kind === "approval_request" &&
+      !item.entry.resolved &&
+      item.inlineApproval !== undefined
+    ) {
+      renderedApprovalIds.add(item.entry.approvalId);
+    }
+  }
+  const trailingIds = new Set(trailingApprovals.map((approval) => approval.approvalId));
+  const unrendered: GroupApprovalItem[] = [];
+  for (const approval of inlineApprovalsById.values()) {
+    if (
+      !renderedApprovalIds.has(approval.approvalId) &&
+      !trailingIds.has(approval.approvalId)
+    ) {
+      unrendered.push(approval);
+    }
+  }
+  return unrendered;
+}

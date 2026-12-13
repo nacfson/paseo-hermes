@@ -503,7 +503,7 @@ const styles = StyleSheet.create({
   },
   headerLeft: {
     flex: 1,
-    minWidth: 0,
+    minWidth: 200,
     flexDirection: "row",
     alignItems: "center",
     gap: 10,

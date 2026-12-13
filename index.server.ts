@@ -202,6 +202,31 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function formatGroupPreviewText(
+  entry: Extract<GroupLogEntry, { kind: "message" }>,
+  collapsedText: string,
+): string {
+  switch (entry.senderRole) {
+    case "user":
+      return `You: ${collapsedText}`;
+    case "bot": {
+      const handle = entry.sender.trim().replace(/^@+/, "") || "bot";
+      return `@${handle}: ${collapsedText}`;
+    }
+    case "system": {
+      const sender = entry.sender.trim();
+      if (!sender || sender.toLowerCase() === "system") {
+        return collapsedText;
+      }
+      return `${sender}: ${collapsedText}`;
+    }
+    default: {
+      const _exhaustive: never = entry.senderRole;
+      return _exhaustive;
+    }
+  }
+}
+
 function extractGroupPreview(
   entries: readonly GroupLogEntry[],
 ): { preview: string | null; updatedAt?: string } {
@@ -223,11 +248,7 @@ function extractGroupPreview(
   if (!latest) {
     return { preview: null };
   }
-  const prefix =
-    latest.senderRole === "user"
-      ? "You"
-      : `@${latest.sender.trim().replace(/^@+/, "") || "bot"}`;
-  const full = `${prefix}: ${latestCollapsed}`;
+  const full = formatGroupPreviewText(latest, latestCollapsed);
   const preview =
     full.length > MAX_GROUP_PREVIEW_CHARS
       ? `${full.slice(0, MAX_GROUP_PREVIEW_CHARS - 1)}…`
@@ -296,6 +317,9 @@ export function createServerPlugin(
   let inFlightRefreshByClient = new WeakMap<HermesClientLike, Promise<void>>();
   let lifecycleQueue: Promise<void> = Promise.resolve();
   let avatarCacheGeneration = 0;
+  let botRefreshGeneration = 0;
+  let groupRefreshGeneration = 0;
+  const roomLogGenerations = new Map<string, number>();
 
   const avatarCache = new Map<string, AvatarCacheEntry>();
 
@@ -501,8 +525,9 @@ export function createServerPlugin(
     if (disposed || activeClient !== client || client.getStatus().kind !== "connected") {
       return;
     }
+    const generation = (botRefreshGeneration += 1);
     const profiles = await client.listProfiles();
-    if (disposed || activeClient !== client) {
+    if (disposed || activeClient !== client || botRefreshGeneration !== generation) {
       return;
     }
     const enriched = await Promise.all(
@@ -516,8 +541,7 @@ export function createServerPlugin(
           ]);
           const fetchedSessions =
             sessionsResult.status === "fulfilled" ? sessionsResult.value : null;
-          const baseSessions =
-            fetchedSessions !== null && fetchedSessions.length > 0 ? fetchedSessions : bot.sessions;
+          const baseSessions = fetchedSessions !== null ? fetchedSessions : bot.sessions;
           const canonicalSessionId =
             bot.canonicalSessionId ??
             baseSessions.find((session) => session.isCanonicalBotChat)?.sessionId ??
@@ -538,10 +562,43 @@ export function createServerPlugin(
         }
       }),
     );
-    if (disposed || activeClient !== client) {
+    if (disposed || activeClient !== client || botRefreshGeneration !== generation) {
       return;
     }
     coordinator.setBots(enriched);
+  }
+
+  async function fetchAndSyncRoomLog(
+    client: HermesClientLike,
+    roomId: string,
+    roomName: string,
+    fallbackRoom: GroupRoomSummary | null,
+  ): Promise<void> {
+    const roomGeneration = (roomLogGenerations.get(roomId) ?? 0) + 1;
+    roomLogGenerations.set(roomId, roomGeneration);
+    try {
+      const log = await client.getGroupLog(roomId, roomName);
+      if (
+        disposed ||
+        activeClient !== client ||
+        roomLogGenerations.get(roomId) !== roomGeneration
+      ) {
+        return;
+      }
+      syncGroupLogToCoordinator(roomId, log);
+      const mergedRoom =
+        coordinator.getSnapshot().groups.find((entry) => entry.roomId === roomId) ??
+        fallbackRoom;
+      emitRoomUpdate(roomId, { kind: "log", client, room: mergedRoom, log });
+    } catch (error) {
+      if (
+        !disposed &&
+        activeClient === client &&
+        roomLogGenerations.get(roomId) === roomGeneration
+      ) {
+        emitRoomUpdate(roomId, { kind: "error", client, message: errorMessage(error) });
+      }
+    }
   }
 
   async function refreshGroups(
@@ -551,34 +608,30 @@ export function createServerPlugin(
     if (disposed || activeClient !== client || client.getStatus().kind !== "connected") {
       return;
     }
+    const generation = (groupRefreshGeneration += 1);
     const groups = await client.listGroups();
     if (disposed || activeClient !== client) {
       return;
     }
-    coordinator.setGroups(groups);
+    const isLatestGroupList = groupRefreshGeneration === generation;
+    if (isLatestGroupList) {
+      coordinator.setGroups(groups);
+    }
 
     const targetSet =
       targetRoomIds && targetRoomIds.length > 0 ? new Set(targetRoomIds) : null;
+    if (!targetSet && !isLatestGroupList) {
+      return;
+    }
+    const activeGroups = isLatestGroupList ? groups : coordinator.getSnapshot().groups;
     const roomsToRefresh = targetSet
-      ? groups.filter((group) => targetSet.has(group.roomId))
-      : groups;
+      ? activeGroups.filter((group) => targetSet.has(group.roomId))
+      : activeGroups;
 
     await Promise.allSettled(
-      roomsToRefresh.map(async (group) => {
-        try {
-          const log = await client.getGroupLog(group.roomId, group.name);
-          if (disposed || activeClient !== client) {
-            return;
-          }
-          syncGroupLogToCoordinator(group.roomId, log);
-          const mergedRoom =
-            coordinator.getSnapshot().groups.find((entry) => entry.roomId === group.roomId) ??
-            group;
-          emitRoomUpdate(group.roomId, { kind: "log", client, room: mergedRoom, log });
-        } catch (error) {
-          emitRoomUpdate(group.roomId, { kind: "error", client, message: errorMessage(error) });
-        }
-      }),
+      roomsToRefresh.map((group) =>
+        fetchAndSyncRoomLog(client, group.roomId, group.name, group),
+      ),
     );
   }
 
@@ -589,19 +642,7 @@ export function createServerPlugin(
     const existingGroup =
       coordinator.getSnapshot().groups.find((group) => group.roomId === roomId) ?? null;
     const roomName = existingGroup?.name ?? roomId;
-    try {
-      const log = await client.getGroupLog(roomId, roomName);
-      if (disposed || activeClient !== client) {
-        return;
-      }
-      syncGroupLogToCoordinator(roomId, log);
-      const mergedRoom =
-        coordinator.getSnapshot().groups.find((group) => group.roomId === roomId) ??
-        existingGroup;
-      emitRoomUpdate(roomId, { kind: "log", client, room: mergedRoom, log });
-    } catch (error) {
-      emitRoomUpdate(roomId, { kind: "error", client, message: errorMessage(error) });
-    }
+    await fetchAndSyncRoomLog(client, roomId, roomName, existingGroup);
   }
 
   function refreshHermesState(client: HermesClientLike): Promise<void> {
@@ -635,6 +676,9 @@ export function createServerPlugin(
     activeClientConfig = null;
     sessionPrompts.clear();
     clearAvatarCache();
+    botRefreshGeneration += 1;
+    groupRefreshGeneration += 1;
+    roomLogGenerations.clear();
     if (client) {
       watchedSessionCounts.delete(client);
       await disconnectClientOnce(client);
@@ -852,8 +896,11 @@ export function createServerPlugin(
       discussionEventId = nonEmpty(fromSnapshot ?? undefined);
     }
     if (!discussionEventId) {
+      const generation = (groupRefreshGeneration += 1);
       const groups = await client.listGroups();
-      coordinator.setGroups(groups);
+      if (!disposed && activeClient === client && groupRefreshGeneration === generation) {
+        coordinator.setGroups(groups);
+      }
       discussionEventId = nonEmpty(
         groups.find((group) => group.roomId === input.roomId)?.activeDiscussionEventId ?? undefined,
       );

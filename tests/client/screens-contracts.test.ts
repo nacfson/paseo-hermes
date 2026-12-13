@@ -753,12 +753,23 @@ describe("screen view models", () => {
         unreadCount: 0,
         preview: "Audit Vitest failures",
       },
+      {
+        connectionId: "zotDebian",
+        profile: "poteto",
+        sessionId: "sess-orphan-42",
+        title: "",
+        isCanonicalBotChat: false,
+        updatedAt: "2026-12-13T07:30:00Z",
+        isRunning: false,
+        unreadCount: 0,
+      },
     ];
 
     expect(filterBotSessions(sessions, "   ").map((s) => s.sessionId)).toEqual([
       "sess-canonical",
       "sess-deploy",
       "sess-oneshot",
+      "sess-orphan-42",
     ]);
     expect(filterBotSessions(sessions, "CHECKLIST").map((s) => s.sessionId)).toEqual([
       "sess-deploy",
@@ -768,6 +779,9 @@ describe("screen view models", () => {
     ]);
     expect(filterBotSessions(sessions, "bot chat").map((s) => s.sessionId)).toEqual([
       "sess-canonical",
+    ]);
+    expect(filterBotSessions(sessions, "ORPHAN-42").map((s) => s.sessionId)).toEqual([
+      "sess-orphan-42",
     ]);
 
     const groups = [

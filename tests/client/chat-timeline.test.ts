@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   buildBotTimelineItems,
   buildGroupTimelineItems,
+  collectUnrenderedGroupApprovals,
   DEFAULT_TIMELINE_WINDOW_SIZE,
   formatMessageClock,
   formatShortTimestamp,
   sliceTimelineWindow,
+  ungroupLeadingTimelineItem,
 } from "../../client/models/chat-timeline.js";
 import type { GroupApprovalItem } from "../../client/models/relay-view-models.js";
 import type { ChatMessage, GroupLogEntry } from "../../shared/types.js";
@@ -493,5 +495,117 @@ describe("sliceTimelineWindow", () => {
     const empty = sliceTimelineWindow([], 80);
     expect(empty.hiddenCount).toBe(0);
     expect(empty.visibleItems).toEqual([]);
+  });
+});
+
+describe("ungroupLeadingTimelineItem", () => {
+  it("ungroups a leading mid-turn bot message or group entry after tail slicing while preserving trailing grouping", () => {
+    const botMessages: ChatMessage[] = Array.from({ length: 85 }, (_, index) => ({
+      id: `m-${index + 1}`,
+      kind: "assistant",
+      text: `Reply ${index + 1}`,
+      createdAt: localIso(2026, 11, 13, 14, Math.floor(index / 30), (index % 30) * 2),
+    }));
+    const botTimeline = buildBotTimelineItems(botMessages, new Date(2026, 11, 13, 15, 0));
+    const slicedBot = sliceTimelineWindow(botTimeline, DEFAULT_TIMELINE_WINDOW_SIZE);
+    expect(slicedBot.visibleItems[0]).toMatchObject({ kind: "message", grouped: true });
+
+    const normalizedBot = ungroupLeadingTimelineItem(slicedBot.visibleItems);
+    expect(normalizedBot[0]).toMatchObject({ kind: "message", grouped: false });
+    expect(normalizedBot[1]).toMatchObject({ kind: "message", grouped: true });
+
+    const groupEntries: GroupLogEntry[] = Array.from({ length: 85 }, (_, index) => ({
+      id: `g-${index + 1}`,
+      roomId: "rm-eng",
+      seq: index + 1,
+      kind: "message",
+      sender: "poteto",
+      senderRole: "bot",
+      text: `Update ${index + 1}`,
+      mentions: [],
+      isUserEscalation: false,
+      createdAt: localIso(2026, 11, 13, 14, Math.floor(index / 30), (index % 30) * 2),
+    }));
+    const groupTimeline = buildGroupTimelineItems(
+      groupEntries,
+      new Map(),
+      new Date(2026, 11, 13, 15, 0),
+    );
+    const slicedGroup = sliceTimelineWindow(groupTimeline, DEFAULT_TIMELINE_WINDOW_SIZE);
+    expect(slicedGroup.visibleItems[0]).toMatchObject({ kind: "entry", grouped: true });
+
+    const normalizedGroup = ungroupLeadingTimelineItem(slicedGroup.visibleItems);
+    expect(normalizedGroup[0]).toMatchObject({ kind: "entry", grouped: false });
+    expect(normalizedGroup[1]).toMatchObject({ kind: "entry", grouped: true });
+
+    expect(ungroupLeadingTimelineItem([])).toEqual([]);
+    const dividerFirst = botTimeline.slice(0, 2);
+    expect(ungroupLeadingTimelineItem(dividerFirst)).toBe(dividerFirst);
+  });
+});
+
+describe("collectUnrenderedGroupApprovals", () => {
+  it("surfaces unresolved approvals clipped outside the 80-item tail and drops them once expanded into view", () => {
+    const oldApproval = makeApproval("appr-old");
+    const trailingOnlyApproval = makeApproval("appr-trailing-only");
+    const entries: GroupLogEntry[] = [
+      {
+        id: "e-appr-old",
+        roomId: "rm-eng",
+        seq: 1,
+        kind: "approval_request",
+        approvalId: "appr-old",
+        memberProfile: "poteto",
+        taskId: "task-1",
+        executionGeneration: 1,
+        commandOrDetail: "git push",
+        resolved: false,
+        createdAt: localIso(2026, 11, 13, 14, 0),
+      },
+      ...Array.from({ length: 82 }, (_, index): GroupLogEntry => ({
+        id: `e-msg-${index + 1}`,
+        roomId: "rm-eng",
+        seq: index + 2,
+        kind: "message",
+        sender: "poteto",
+        senderRole: "bot",
+        text: `Followup ${index + 1}`,
+        mentions: [],
+        isUserEscalation: false,
+        createdAt: localIso(2026, 11, 13, 14, 1 + Math.floor(index / 30), (index % 30) * 2),
+      })),
+    ];
+
+    const inlineApprovalsById = new Map<string, GroupApprovalItem>([
+      [oldApproval.approvalId, oldApproval],
+    ]);
+    const timeline = buildGroupTimelineItems(
+      entries,
+      inlineApprovalsById,
+      new Date(2026, 11, 13, 15, 0),
+    );
+
+    const clipped = sliceTimelineWindow(timeline, DEFAULT_TIMELINE_WINDOW_SIZE);
+    expect(clipped.hiddenCount).toBeGreaterThan(0);
+    expect(
+      collectUnrenderedGroupApprovals(clipped.visibleItems, inlineApprovalsById, [
+        trailingOnlyApproval,
+      ]).map((a) => a.approvalId),
+    ).toEqual(["appr-old"]);
+
+    expect(
+      collectUnrenderedGroupApprovals(clipped.visibleItems, inlineApprovalsById, [
+        oldApproval,
+        trailingOnlyApproval,
+      ]),
+    ).toEqual([]);
+
+    const expanded = sliceTimelineWindow(timeline, 160);
+    expect(expanded.hiddenCount).toBe(0);
+    expect(
+      collectUnrenderedGroupApprovals(expanded.visibleItems, inlineApprovalsById, [
+        trailingOnlyApproval,
+      ]),
+    ).toEqual([]);
   });
 });
