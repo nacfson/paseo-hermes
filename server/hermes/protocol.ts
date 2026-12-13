@@ -12,12 +12,25 @@ import type {
 /** Canonical title of each Hermes bot's persistent DM conversation. */
 export const BOT_CHAT_TITLE = "Bot Chat";
 
+/** Maximum accepted character length for a synced bot avatar data URL (~192 KB decoded). */
+export const MAX_AVATAR_DATA_URL_CHARS = 262_144;
+
 type HermesPromptNeedsYou = Extract<NeedsYouItem, { kind: "hermes_prompt" }>;
 type GroupApprovalNeedsYou = Extract<NeedsYouItem, { kind: "group_approval" }>;
 type GroupEscalationNeedsYou = Extract<NeedsYouItem, { kind: "group_escalation" }>;
 
 const EPOCH_ISO = new Date(0).toISOString();
 const MAX_ESCALATION_SUMMARY_CHARS = 500;
+const MAX_PREVIEW_CHARS = 160;
+const ALLOWED_AVATAR_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+]);
+const AVATAR_DATA_URL_RE = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/]+={0,2})$/i;
+const RAW_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const MENTION_TOKEN_RE = /@([A-Za-z0-9][A-Za-z0-9._:-]*)/g;
 const USER_ESCALATION_MENTION_RE = /(?:^|[^A-Za-z0-9_])@user(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/i;
 const HANDLE_HANDOFF_RE = /^Message from 🤖\s+(.+?)\s+\(@([^)\s]+)\):\s*([\s\S]*)$/i;
@@ -44,6 +57,8 @@ const RawProfileSessionSchema = z.looseObject({
   running: z.boolean().nullable().optional(),
   last_active: TimestampSchema,
   started_at: TimestampSchema,
+  preview: z.string().nullable().optional(),
+  message_count: z.number().nullable().optional(),
 });
 
 const RawSessionRowSchema = z.looseObject({
@@ -64,6 +79,8 @@ const RawSessionRowSchema = z.looseObject({
   unread: z.boolean().nullable().optional(),
   unread_count: z.number().nullable().optional(),
   unreadCount: z.number().nullable().optional(),
+  preview: z.string().nullable().optional(),
+  message_count: z.number().nullable().optional(),
 });
 
 const RawProfileRowSchema = z.looseObject({
@@ -71,6 +88,9 @@ const RawProfileRowSchema = z.looseObject({
   display_name: z.string().nullable().optional(),
   bot_title: z.string().nullable().optional(),
   title: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  has_avatar: z.boolean().nullable().optional(),
+  ui_meta_revisions: z.record(z.string(), z.unknown()).nullable().optional(),
   gateway_running: z.boolean().nullable().optional(),
   running: z.boolean().nullable().optional(),
   is_running: z.boolean().nullable().optional(),
@@ -82,6 +102,13 @@ const RawProfileRowSchema = z.looseObject({
   last_session: RawProfileSessionSchema.nullable().optional(),
   worker_session: RawProfileSessionSchema.nullable().optional(),
   sessions: z.array(z.unknown()).nullable().optional(),
+});
+
+const RawProfileAssetSchema = z.looseObject({
+  found: z.boolean(),
+  mime: z.string().nullable().optional(),
+  size: z.number().nullable().optional(),
+  data: z.string().nullable().optional(),
 });
 
 const RawProfilesEnvelopeSchema = z.union([
@@ -346,6 +373,22 @@ function toIsoTimestamp(value: unknown, fallback = EPOCH_ISO): string {
   return fallback;
 }
 
+function toOptionalIsoTimestamp(value: unknown): string | undefined {
+  const iso = toIsoTimestamp(value, "");
+  return iso || undefined;
+}
+
+function formatPreview(value: unknown, maxChars = MAX_PREVIEW_CHARS): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const collapsed = value.replace(/\s+/g, " ").trim();
+  if (!collapsed) {
+    return undefined;
+  }
+  return collapsed.length > maxChars ? `${collapsed.slice(0, maxChars - 1)}…` : collapsed;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -603,6 +646,42 @@ function parseTranscriptMessage(
   return null;
 }
 
+/** Validates `profiles.get_asset` payloads into an allowlisted raster image data URL or `null`. */
+export function parseProfileAssetResult(raw: unknown): string | null {
+  const parsed = RawProfileAssetSchema.safeParse(raw);
+  if (!parsed.success || !parsed.data.found) {
+    return null;
+  }
+
+  const rawData = typeof parsed.data.data === "string" ? parsed.data.data.trim() : "";
+  if (!rawData || rawData.length > MAX_AVATAR_DATA_URL_CHARS) {
+    return null;
+  }
+
+  const rawMime = nonEmpty(parsed.data.mime)?.toLowerCase();
+  if (rawMime && !ALLOWED_AVATAR_MIMES.has(rawMime)) {
+    return null;
+  }
+
+  const dataUrlMatch = AVATAR_DATA_URL_RE.exec(rawData);
+  if (dataUrlMatch) {
+    const embeddedMime = dataUrlMatch[1].toLowerCase();
+    const base64Payload = dataUrlMatch[2];
+    if (!ALLOWED_AVATAR_MIMES.has(embeddedMime)) {
+      return null;
+    }
+    const normalized = `data:${embeddedMime};base64,${base64Payload}`;
+    return normalized.length <= MAX_AVATAR_DATA_URL_CHARS ? normalized : null;
+  }
+
+  if (!rawMime || !RAW_BASE64_RE.test(rawData)) {
+    return null;
+  }
+
+  const dataUrl = `data:${rawMime};base64,${rawData}`;
+  return dataUrl.length <= MAX_AVATAR_DATA_URL_CHARS ? dataUrl : null;
+}
+
 /** Parses `profiles.list` (or `/api/profiles`) into domain `BotEntry[]` without failing on unserved profiles. */
 export function parseProfilesList(
   raw: unknown,
@@ -660,6 +739,13 @@ export function parseProfilesList(
     const sessions = Array.isArray(row.sessions)
       ? parseSessionsList(row.sessions, connectionId, profile)
       : [];
+    const description = nonEmpty(row.description);
+    const preview =
+      formatPreview(row.canonical_session?.preview) ?? formatPreview(row.last_session?.preview);
+    const lastActiveAt =
+      toOptionalIsoTimestamp(row.canonical_session?.last_active) ??
+      toOptionalIsoTimestamp(row.last_session?.last_active);
+    const hasAvatar = typeof row.has_avatar === "boolean" ? row.has_avatar : undefined;
 
     entries.push({
       connectionId,
@@ -670,6 +756,10 @@ export function parseProfilesList(
       isRunning,
       unreadCount: toNonNegativeInt(row.unread_count ?? row.unreadCount ?? 0),
       waitingCount: toNonNegativeInt(row.waiting_count ?? row.waitingCount ?? 0),
+      ...(description !== undefined ? { description } : {}),
+      ...(preview !== undefined ? { preview } : {}),
+      ...(lastActiveAt !== undefined ? { lastActiveAt } : {}),
+      ...(hasAvatar !== undefined ? { hasAvatar } : {}),
       sessions,
     });
   }
@@ -729,6 +819,14 @@ export function parseSessionsList(
             ? 1
             : 0;
 
+    const preview = formatPreview(row.preview);
+    const messageCount =
+      typeof row.message_count === "number" &&
+      Number.isFinite(row.message_count) &&
+      row.message_count >= 0
+        ? toNonNegativeInt(row.message_count)
+        : undefined;
+
     summaries.push({
       connectionId,
       profile,
@@ -738,6 +836,8 @@ export function parseSessionsList(
       updatedAt,
       isRunning,
       unreadCount,
+      ...(preview !== undefined ? { preview } : {}),
+      ...(messageCount !== undefined ? { messageCount } : {}),
     });
   }
 

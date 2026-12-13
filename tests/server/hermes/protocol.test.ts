@@ -11,9 +11,11 @@ import {
 import {
   BOT_CHAT_TITLE,
   HermesProtocolError,
+  MAX_AVATAR_DATA_URL_CHARS,
   hasUserEscalationMention,
   parseGroupLog,
   parseGroupsList,
+  parseProfileAssetResult,
   parseProfilesList,
   parseSessionResumeSnapshot,
   parseSessionStreamFrame,
@@ -75,6 +77,7 @@ describe("Hermes protocol parsers", () => {
         isRunning: true,
         unreadCount: 0,
         waitingCount: 0,
+        lastActiveAt: new Date(1793978900 * 1000).toISOString(),
         sessions: [],
       });
 
@@ -99,7 +102,68 @@ describe("Hermes protocol parsers", () => {
         isRunning: false,
         unreadCount: 0,
         waitingCount: 0,
+        description: "Sleeps until woken",
         sessions: [],
+      });
+    });
+
+    it("extracts description, hasAvatar, collapsed preview (canonical preferred over last_session), and ISO lastActiveAt", () => {
+      const longCanonicalPreview = `  First line\n\tsecond   line   ${"x".repeat(200)}  `;
+      const raw = {
+        profiles: [
+          {
+            name: "poteto",
+            display_name: "Poteto",
+            description: "  Lead coordinator  ",
+            has_avatar: true,
+            ui_meta_revisions: { avatar: 4 },
+            canonical_session: {
+              id: "sess-c",
+              preview: longCanonicalPreview,
+              last_active: 1793978900,
+              message_count: 42,
+            },
+            last_session: {
+              id: "sess-l",
+              preview: "Fallback preview should not win",
+              last_active: 1793978000,
+            },
+          },
+          {
+            name: "pr-bot",
+            has_avatar: false,
+            canonical_session: {
+              id: "sess-c2",
+              preview: "   \n  ",
+            },
+            last_session: {
+              id: "sess-l2",
+              preview: "  Reviewing   PR\n#188  ",
+              last_active: 1793978800,
+            },
+          },
+        ],
+      };
+
+      const entries = parseProfilesList(raw, "zotDebian");
+      expect(BotEntrySchema.array().parse(entries)).toEqual(entries);
+
+      expect(entries[0]).toMatchObject({
+        profile: "poteto",
+        description: "Lead coordinator",
+        hasAvatar: true,
+        lastActiveAt: new Date(1793978900 * 1000).toISOString(),
+      });
+      expect(entries[0].preview).toBeDefined();
+      expect(entries[0].preview?.startsWith("First line second line ")).toBe(true);
+      expect(entries[0].preview?.length).toBeLessThanOrEqual(160);
+      expect(entries[0].preview).not.toContain("\n");
+
+      expect(entries[1]).toMatchObject({
+        profile: "pr-bot",
+        hasAvatar: false,
+        preview: "Reviewing PR #188",
+        lastActiveAt: new Date(1793978800 * 1000).toISOString(),
       });
     });
 
@@ -208,6 +272,209 @@ describe("Hermes protocol parsers", () => {
       const sessions = parseSessionsList(raw, "local", "default");
       expect(sessions.map((s) => s.sessionId)).toEqual(["s-bot", "s-ord"]);
       expect(sessions[0].isRunning).toBe(true);
+    });
+
+    it("extracts trimmed single-line preview capped at 160 chars and messageCount", () => {
+      const longPreview = `  Line one\n\nline two  ${"a".repeat(200)}`;
+      const raw = {
+        sessions: [
+          {
+            session_id: "s-1",
+            title: "Long preview thread",
+            last_active_at: 1700000200,
+            preview: longPreview,
+            message_count: 17,
+          },
+          {
+            session_id: "s-2",
+            title: "Empty preview thread",
+            last_active_at: 1700000100,
+            preview: "   \n\t  ",
+            message_count: 0,
+          },
+          {
+            session_id: "s-3",
+            title: "Legacy thread",
+            last_active_at: 1700000050,
+            preview: null,
+            message_count: -5,
+          },
+        ],
+      };
+
+      const sessions = parseSessionsList(raw, "zotDebian", "poteto");
+      expect(BotSessionSummarySchema.array().parse(sessions)).toEqual(sessions);
+      expect(sessions[0].messageCount).toBe(17);
+      expect(sessions[0].preview?.startsWith("Line one line two ")).toBe(true);
+      expect(sessions[0].preview?.length).toBeLessThanOrEqual(160);
+      expect(sessions[0].preview).not.toContain("\n");
+
+      expect(sessions[1].preview).toBeUndefined();
+      expect(sessions[1].messageCount).toBe(0);
+
+      expect(sessions[2].preview).toBeUndefined();
+      expect(sessions[2].messageCount).toBeUndefined();
+    });
+  });
+
+  describe("parseProfileAssetResult", () => {
+    it("returns valid data URL directly when found is true and MIME is allowlisted", () => {
+      const dataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/png",
+          size: 16,
+          data: dataUrl,
+        }),
+      ).toBe(dataUrl);
+
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          data: "data:image/jpg;base64,AAAA",
+        }),
+      ).toBe("data:image/jpg;base64,AAAA");
+    });
+
+    it("wraps raw base64 with validated allowlisted MIME types", () => {
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/webp",
+          data: "UklGRg==",
+        }),
+      ).toBe("data:image/webp;base64,UklGRg==");
+
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/jpeg",
+          data: "/9j/4AAQ",
+        }),
+      ).toBe("data:image/jpeg;base64,/9j/4AAQ");
+
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/gif",
+          data: "R0lGODlh",
+        }),
+      ).toBe("data:image/gif;base64,R0lGODlh");
+    });
+
+    it("rejects not-found, empty, disallowed MIME, malformed base64, and oversized payloads", () => {
+      expect(parseProfileAssetResult(null)).toBeNull();
+      expect(parseProfileAssetResult({})).toBeNull();
+      expect(
+        parseProfileAssetResult({
+          found: false,
+          mime: "image/png",
+          data: "data:image/png;base64,AAAA",
+        }),
+      ).toBeNull();
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/png",
+          data: "",
+        }),
+      ).toBeNull();
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/png",
+          data: "   ",
+        }),
+      ).toBeNull();
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/svg+xml",
+          data: "data:image/svg+xml;base64,PHN2Zz4=",
+        }),
+      ).toBeNull();
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/svg+xml",
+          data: "PHN2Zz4=",
+        }),
+      ).toBeNull();
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "text/html",
+          data: "data:text/html;base64,PGh0bWw+",
+        }),
+      ).toBeNull();
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "application/octet-stream",
+          data: "AAAA",
+        }),
+      ).toBeNull();
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          data: "AAAA",
+        }),
+      ).toBeNull();
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/png",
+          data: "data:image/png;base64,not valid base64!",
+        }),
+      ).toBeNull();
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/png",
+          data: "data:image/png;base64,",
+        }),
+      ).toBeNull();
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/png",
+          data: "data:image/png,AAAA",
+        }),
+      ).toBeNull();
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/png",
+          data: "not-base64-$$$",
+        }),
+      ).toBeNull();
+
+      const prefix = "data:image/png;base64,";
+      const exactMaxPayload = "A".repeat(MAX_AVATAR_DATA_URL_CHARS - prefix.length);
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/png",
+          data: `${prefix}${exactMaxPayload}`,
+        }),
+      ).toBe(`${prefix}${exactMaxPayload}`);
+
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/png",
+          data: `${prefix}${exactMaxPayload}A`,
+        }),
+      ).toBeNull();
+
+      expect(
+        parseProfileAssetResult({
+          found: true,
+          mime: "image/png",
+          data: `${exactMaxPayload}A`,
+        }),
+      ).toBeNull();
     });
   });
 

@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
+  BotEntrySchema,
+  BotSessionSummarySchema,
   DEFAULT_SETTINGS,
+  GroupRoomSummarySchema,
   RELAY_SETTINGS,
   RPC_ANSWER_PASEO_QUESTION,
   RPC_DISMISS_ESCALATION,
@@ -342,5 +345,93 @@ describe("shared contracts", () => {
         escalation: null,
       }),
     ).toThrow();
+  });
+
+  it("accepts legacy and enriched BotSessionSummary, BotEntry, and GroupRoomSummary payloads", () => {
+    const legacySession = {
+      connectionId: "zotDebian",
+      profile: "poteto",
+      sessionId: "s1",
+      title: "Bot Chat",
+      isCanonicalBotChat: true,
+      updatedAt: "2026-12-13T08:00:00Z",
+      isRunning: false,
+      unreadCount: 0,
+    };
+    expect(BotSessionSummarySchema.parse(legacySession)).toEqual(legacySession);
+
+    const enrichedSession = {
+      ...legacySession,
+      preview: "Last message preview",
+      messageCount: 14,
+    };
+    expect(BotSessionSummarySchema.parse(enrichedSession)).toEqual(enrichedSession);
+    expect(
+      BotSessionSummarySchema.parse({ ...legacySession, preview: null, messageCount: 0 }),
+    ).toMatchObject({ preview: null, messageCount: 0 });
+    expect(() =>
+      BotSessionSummarySchema.parse({ ...legacySession, messageCount: -1 }),
+    ).toThrow();
+
+    const legacyBot = {
+      connectionId: "zotDebian",
+      profile: "poteto",
+      title: "Poteto",
+      served: true,
+      canonicalSessionId: "s1",
+      isRunning: false,
+      unreadCount: 0,
+      waitingCount: 0,
+      sessions: [legacySession],
+    };
+    expect(BotEntrySchema.parse(legacyBot)).toEqual(legacyBot);
+
+    const enrichedBot = {
+      ...legacyBot,
+      description: "Primary coordinator",
+      preview: "Checked CI status",
+      lastActiveAt: "2026-12-13T08:05:00Z",
+      hasAvatar: true,
+      avatarDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+      sessions: [enrichedSession],
+    };
+    expect(BotEntrySchema.parse(enrichedBot)).toEqual(enrichedBot);
+    expect(
+      BotEntrySchema.parse({
+        ...legacyBot,
+        description: null,
+        preview: null,
+        lastActiveAt: null,
+        hasAvatar: false,
+        avatarDataUrl: null,
+      }),
+    ).toMatchObject({
+      description: null,
+      preview: null,
+      lastActiveAt: null,
+      hasAvatar: false,
+      avatarDataUrl: null,
+    });
+
+    const legacyGroup = {
+      connectionId: "zotDebian",
+      roomId: "rm1",
+      name: "eng-delivery",
+      members: ["poteto", "pr-bot"],
+      isRunning: false,
+      unreadCount: 0,
+      waitingCount: 0,
+      updatedAt: "2026-12-13T08:00:00Z",
+    };
+    expect(GroupRoomSummarySchema.parse(legacyGroup)).toEqual(legacyGroup);
+
+    const enrichedGroup = {
+      ...legacyGroup,
+      preview: "@pr-bot: Ready to merge",
+    };
+    expect(GroupRoomSummarySchema.parse(enrichedGroup)).toEqual(enrichedGroup);
+    expect(GroupRoomSummarySchema.parse({ ...legacyGroup, preview: null })).toMatchObject({
+      preview: null,
+    });
   });
 });

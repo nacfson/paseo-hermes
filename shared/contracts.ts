@@ -17,6 +17,8 @@ export const BotSessionSummarySchema = z.object({
   updatedAt: z.string(),
   isRunning: z.boolean(),
   unreadCount: z.number().int().nonnegative(),
+  preview: z.string().nullable().optional(),
+  messageCount: z.number().int().nonnegative().optional(),
 });
 
 export const BotEntrySchema = z.object({
@@ -28,6 +30,11 @@ export const BotEntrySchema = z.object({
   isRunning: z.boolean(),
   unreadCount: z.number().int().nonnegative(),
   waitingCount: z.number().int().nonnegative(),
+  description: z.string().nullable().optional(),
+  preview: z.string().nullable().optional(),
+  lastActiveAt: z.string().nullable().optional(),
+  hasAvatar: z.boolean().optional(),
+  avatarDataUrl: z.string().nullable().optional(),
   sessions: z.array(BotSessionSummarySchema),
 });
 
@@ -42,6 +49,7 @@ export const GroupRoomSummarySchema = z.object({
   updatedAt: z.string(),
   activeDiscussionEventId: z.string().nullable().optional(),
   topic: z.string().nullable().optional(),
+  preview: z.string().nullable().optional(),
 });
 
 export const ChatMessageSchema = z.discriminatedUnion("kind", [
