@@ -1,0 +1,2078 @@
+import type {
+  OwnedSubscription,
+  PaseoAgent,
+  PaseoAgentListOptions,
+  PaseoAgentListResult,
+  PaseoApi,
+  PaseoWorkspace,
+  PaseoWorkspaceListOptions,
+  PaseoWorkspaceListResult,
+} from "@getpaseo/client";
+import type {
+  PluginRpcContract,
+  PluginSubscriptionContract,
+  SettingsDefinition,
+} from "@getpaseo/plugin";
+import type {
+  PluginHandlerContext,
+  PluginHookContext,
+  PluginHookPayload,
+  PluginHookResult,
+  PluginHooks,
+  PluginServerContext,
+  PluginSettings,
+  PluginSettingsState,
+  PluginSubscriptionContext,
+} from "@getpaseo/plugin/server";
+import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
+import type { ProjectPlacementPayload } from "@getpaseo/protocol/messages";
+import { describe, expect, it, vi } from "vitest";
+import type { ZodType, input as ZodInput, output as ZodOutput } from "zod";
+import contribute, { createServerPlugin, type HermesClientLike } from "../../../index.server.js";
+import type { HermesClientConfig, HermesGatewayEvent } from "../../../server/hermes/client.js";
+import { RelayCoordinator, type SyncNotifier } from "../../../server/relay/coordinator.js";
+import { PaseoRelayBridge } from "../../../server/relay/paseo-bridge.js";
+import {
+  DEFAULT_SETTINGS,
+  RELAY_SETTINGS,
+  RPC_ANSWER_PASEO_QUESTION,
+  RPC_DISMISS_ESCALATION,
+  RPC_GET_SNAPSHOT,
+  RPC_GROUP_CONTROL,
+  RPC_RECONNECT_HERMES,
+  RPC_RESOLVE_GROUP_APPROVAL,
+  RPC_RESOLVE_HERMES_PROMPT,
+  RPC_RESOLVE_PASEO_PERMISSION,
+  RPC_SEND_BOT_MESSAGE,
+  RPC_SEND_GROUP_MESSAGE,
+  SUB_BOT_SESSION,
+  SUB_GROUP_ROOM,
+  SUB_RELAY_STATE,
+} from "../../../shared/contracts.js";
+import type {
+  BotEntry,
+  ConnectionStatus,
+  GroupLogEntry,
+  GroupRoomSummary,
+  NeedsYouItem,
+  PluginSettingsValues,
+} from "../../../shared/types.js";
+
+function notImplemented(name: string): never {
+  throw new Error(`Not implemented in mock: ${name}`);
+}
+
+function makeAgentSnapshot(overrides: Partial<PaseoAgent> = {}): PaseoAgent {
+  return {
+    id: "agent-1",
+    provider: "antigravity",
+    cwd: "/srv/repo/worktrees/feat-relay",
+    workspaceId: "ws-1",
+    model: "gemini-3-pro",
+    createdAt: "2026-12-13T08:00:00.000Z",
+    updatedAt: "2026-12-13T08:05:00.000Z",
+    lastUserMessageAt: "2026-12-13T08:04:00.000Z",
+    status: "running",
+    capabilities: {
+      supportsStreaming: true,
+      supportsSessionPersistence: true,
+      supportsDynamicModes: true,
+      supportsMcpServers: true,
+      supportsReasoningStream: true,
+      supportsToolInvocations: true,
+    },
+    currentModeId: "default",
+    availableModes: [{ id: "default", label: "Default" }],
+    pendingPermissions: [],
+    persistence: null,
+    title: "Implement relay bridge",
+    labels: {},
+    ...overrides,
+  };
+}
+
+function makeWorkspace(overrides: Partial<PaseoWorkspace> = {}): PaseoWorkspace {
+  return {
+    id: "ws-1",
+    projectId: "proj-1",
+    projectDisplayName: "paseo-hermes",
+    projectRootPath: "/srv/repo",
+    workspaceDirectory: "/srv/repo/worktrees/feat-relay",
+    projectKind: "git",
+    workspaceKind: "worktree",
+    name: "feat-relay",
+    branch: "feat/relay",
+    archivingAt: null,
+    status: "running",
+    statusEnteredAt: "2026-12-13T08:00:00.000Z",
+    activityAt: "2026-12-13T08:05:00.000Z",
+    diffStat: { additions: 42, deletions: 7 },
+    scripts: [],
+    gitRuntime: {
+      currentBranch: "feat/relay",
+      remoteUrl: null,
+      isPaseoOwnedWorktree: true,
+      isDirty: true,
+    },
+    githubRuntime: null,
+    ...overrides,
+  };
+}
+
+function makeProjectPlacement(branch: string | null = "feat/relay"): ProjectPlacementPayload {
+  return {
+    projectKey: "proj-1",
+    projectName: "paseo-hermes",
+    workspaceName: "feat-relay",
+    checkout:
+      branch === null
+        ? {
+            cwd: "/srv/repo",
+            isGit: false,
+            currentBranch: null,
+            remoteUrl: null,
+            worktreeRoot: null,
+            isPaseoOwnedWorktree: false,
+            mainRepoRoot: null,
+          }
+        : {
+            cwd: "/srv/repo/worktrees/feat-relay",
+            isGit: true,
+            currentBranch: branch,
+            remoteUrl: null,
+            worktreeRoot: "/srv/repo/worktrees/feat-relay",
+            isPaseoOwnedWorktree: true,
+            mainRepoRoot: "/srv/repo",
+          },
+  };
+}
+
+interface MockPaseoHarness {
+  readonly api: PaseoApi;
+  readonly agents: Map<string, PaseoAgent>;
+  readonly workspaces: Map<string, PaseoWorkspace>;
+  readonly respondToPermissionMock: ReturnType<
+    typeof vi.fn<
+      (
+        agentId: string,
+        opts: Parameters<ReturnType<PaseoApi["agents"]["ref"]>["respondToPermission"]>[0],
+      ) => Promise<void>
+    >
+  >;
+  readonly sendPromptMock: ReturnType<
+    typeof vi.fn<(agentId: string, text: string) => Promise<void>>
+  >;
+}
+
+function createMockPaseoApi(initial?: {
+  agents?: readonly PaseoAgent[];
+  workspaces?: readonly PaseoWorkspace[];
+}): MockPaseoHarness {
+  const agents = new Map<string, PaseoAgent>(
+    (initial?.agents ?? []).map((agent) => [agent.id, agent]),
+  );
+  const workspaces = new Map<string, PaseoWorkspace>(
+    (initial?.workspaces ?? []).map((workspace) => [workspace.id, workspace]),
+  );
+
+  const respondToPermissionMock = vi.fn<
+    (
+      agentId: string,
+      opts: Parameters<ReturnType<PaseoApi["agents"]["ref"]>["respondToPermission"]>[0],
+    ) => Promise<void>
+  >(async () => undefined);
+  const sendPromptMock = vi.fn<(agentId: string, text: string) => Promise<void>>(
+    async () => undefined,
+  );
+
+  const makeAgentHandle = (
+    agentOrId: string | PaseoAgent,
+  ): ReturnType<PaseoApi["agents"]["ref"]> => {
+    const id = typeof agentOrId === "string" ? agentOrId : agentOrId.id;
+    return {
+      id,
+      address: { serverId: "srv_test", agentId: id },
+      get workspaceId() {
+        return agents.get(id)?.workspaceId ?? null;
+      },
+      get cwd() {
+        return agents.get(id)?.cwd ?? null;
+      },
+      get status() {
+        return agents.get(id)?.status ?? null;
+      },
+      get capabilities() {
+        return agents.get(id)?.capabilities ?? null;
+      },
+      get availableModes() {
+        return agents.get(id)?.availableModes ?? null;
+      },
+      get pendingPermissions() {
+        return agents.get(id)?.pendingPermissions ?? null;
+      },
+      get activeTurn() {
+        return agents.get(id)?.activeTurn ?? null;
+      },
+      get lastUsage() {
+        return agents.get(id)?.lastUsage ?? null;
+      },
+      get lastError() {
+        return agents.get(id)?.lastError ?? null;
+      },
+      get features() {
+        return agents.get(id)?.features ?? null;
+      },
+      get options() {
+        return agents.get(id)?.options ?? null;
+      },
+      get controls() {
+        return agents.get(id)?.controls ?? null;
+      },
+      get metadata() {
+        return agents.get(id)?.metadata ?? null;
+      },
+      get runtimeInfo() {
+        return agents.get(id)?.runtimeInfo ?? null;
+      },
+      get archivedAt() {
+        return agents.get(id)?.archivedAt ?? null;
+      },
+      timeline: {
+        append: async () => ({ seq: 1, epoch: "e1" }),
+        refetch: () => notImplemented("timeline.refetch"),
+        subscribe: () => notImplemented("timeline.subscribe"),
+      },
+      backgroundWork: {
+        stop: async () => undefined,
+        list: async () => [],
+        subscribe: () => () => undefined,
+      },
+      queue: {
+        list: () => notImplemented("queue.list"),
+        withdraw: () => notImplemented("queue.withdraw"),
+        promote: () => notImplemented("queue.promote"),
+        subscribe: () => () => undefined,
+      },
+      current: () => agents.get(id) ?? null,
+      refresh: async () => {
+        const agent = agents.get(id);
+        if (!agent) {
+          return null;
+        }
+        const ws = agent.workspaceId ? workspaces.get(agent.workspaceId) : undefined;
+        return {
+          agent,
+          project: makeProjectPlacement(ws?.gitRuntime?.currentBranch ?? ws?.branch ?? null),
+        };
+      },
+      reload: async () => null,
+      send: async (text) => sendPromptMock(id, text),
+      respondToPermission: async (opts) => respondToPermissionMock(id, opts),
+      setOptions: async () => undefined,
+      setMetadata: async () => undefined,
+      run: () => notImplemented("agent.run"),
+      waitForFinish: () => notImplemented("agent.waitForFinish"),
+      commands: () => notImplemented("agent.commands"),
+      archive: async () => ({ archivedAt: new Date().toISOString() }),
+      detach: async () => undefined,
+      subscribe: () => () => undefined,
+    };
+  };
+
+  const makeWorkspaceHandle = (
+    workspaceOrId: string | PaseoWorkspace,
+  ): ReturnType<PaseoApi["workspaces"]["ref"]> => {
+    const id = typeof workspaceOrId === "string" ? workspaceOrId : workspaceOrId.id;
+    return {
+      id,
+      get projectId() {
+        return workspaces.get(id)?.projectId ?? null;
+      },
+      get directory() {
+        return workspaces.get(id)?.workspaceDirectory ?? null;
+      },
+      get name() {
+        return workspaces.get(id)?.name ?? null;
+      },
+      get status() {
+        return workspaces.get(id)?.status ?? null;
+      },
+      get metadata() {
+        return workspaces.get(id)?.metadata ?? null;
+      },
+      agents: {
+        create: async () => makeAgentHandle(id),
+      },
+      terminals: {
+        create: () => notImplemented("workspace.terminals.create"),
+        list: () => notImplemented("workspace.terminals.list"),
+      },
+      current: () => workspaces.get(id) ?? null,
+      refresh: async () => workspaces.get(id) ?? null,
+      setTitle: async (title) => ({ title }),
+      setMetadata: async () => undefined,
+      setPinned: async () => ({ pinnedAt: null }),
+      setLabel: async () => ({ labels: [] }),
+      setBaseBranch: async ({ baseRef }) => ({ baseRef }),
+      archive: async () => ({
+        requestId: "r1",
+        workspaceId: id,
+        archivedAt: null,
+        error: null,
+      }),
+      subscribe: () => () => undefined,
+    };
+  };
+
+  function listWorkspaces(
+    options: PaseoWorkspaceListOptions & { subscribe: {} },
+  ): Promise<
+    PaseoWorkspaceListResult & {
+      subscriptionId: string;
+      subscription: OwnedSubscription<PaseoWorkspaceListResult>;
+    }
+  >;
+  function listWorkspaces(options?: PaseoWorkspaceListOptions): Promise<PaseoWorkspaceListResult>;
+  function listWorkspaces(
+    options?: PaseoWorkspaceListOptions & { subscribe?: {} },
+  ): Promise<PaseoWorkspaceListResult> {
+    if (options?.subscribe) {
+      return notImplemented("workspaces.list(subscribe)");
+    }
+    return Promise.resolve({
+      requestId: "ws-list",
+      entries: [...workspaces.values()],
+      pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+    });
+  }
+
+  function listAgents(
+    options: PaseoAgentListOptions & { subscribe: {} },
+  ): Promise<
+    PaseoAgentListResult & {
+      subscriptionId: string;
+      subscription: OwnedSubscription<PaseoAgentListResult>;
+    }
+  >;
+  function listAgents(options?: PaseoAgentListOptions): Promise<PaseoAgentListResult>;
+  function listAgents(
+    options?: PaseoAgentListOptions & { subscribe?: {} },
+  ): Promise<PaseoAgentListResult> {
+    if (options?.subscribe) {
+      return notImplemented("agents.list(subscribe)");
+    }
+    return Promise.resolve({
+      requestId: "agent-list",
+      entries: [...agents.values()].map((agent) => {
+        const ws = agent.workspaceId ? workspaces.get(agent.workspaceId) : undefined;
+        return {
+          agent,
+          project: makeProjectPlacement(ws?.gitRuntime?.currentBranch ?? ws?.branch ?? null),
+        };
+      }),
+      pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+    });
+  }
+
+  const api: PaseoApi = {
+    hosts: {
+      list: () => notImplemented("hosts.list"),
+      observe: () => notImplemented("hosts.observe"),
+      add: () => notImplemented("hosts.add"),
+      update: () => notImplemented("hosts.update"),
+      remove: () => notImplemented("hosts.remove"),
+      client: () => notImplemented("hosts.client"),
+    },
+    dispose: async () => undefined,
+    observeEvents: () => notImplemented("observeEvents"),
+    terminals: {
+      create: () => notImplemented("terminals.create"),
+      list: () => notImplemented("terminals.list"),
+      ref: () => notImplemented("terminals.ref"),
+    },
+    workspaces: {
+      list: listWorkspaces,
+      ref: makeWorkspaceHandle,
+      open: async () => makeWorkspaceHandle("ws-1"),
+      create: async () => makeWorkspaceHandle("ws-1"),
+      archive: async (ws) => ({
+        requestId: "r1",
+        workspaceId: typeof ws === "string" ? ws : ws.id,
+        archivedAt: null,
+        error: null,
+      }),
+      subscribe: () => () => undefined,
+    },
+    projects: {
+      list: async () => ({ requestId: "proj-list", projects: [] }),
+      subscribe: () => () => undefined,
+    },
+    agents: {
+      list: listAgents,
+      ref: makeAgentHandle,
+      create: async () => makeAgentHandle("agent-1"),
+      subscribe: () => () => undefined,
+    },
+    providers: {
+      listModels: () => notImplemented("providers.listModels"),
+      listModes: () => notImplemented("providers.listModes"),
+      listControls: () => notImplemented("providers.listControls"),
+      listFeatures: () => notImplemented("providers.listFeatures"),
+      listAvailable: () => notImplemented("providers.listAvailable"),
+      snapshot: () => notImplemented("providers.snapshot"),
+      waitForReady: () => notImplemented("providers.waitForReady"),
+      refresh: () => notImplemented("providers.refresh"),
+      diagnostic: () => notImplemented("providers.diagnostic"),
+      listUsage: () => notImplemented("providers.listUsage"),
+      subscribe: () => () => undefined,
+    },
+    config: {
+      get: () => notImplemented("config.get"),
+      patch: () => notImplemented("config.patch"),
+    },
+  };
+
+  return {
+    api,
+    agents,
+    workspaces,
+    respondToPermissionMock,
+    sendPromptMock,
+  };
+}
+
+type StoredHookInvoker = (payload: unknown, context: PluginHookContext) => Promise<unknown>;
+type StoredRpcInvoker = (input: unknown, context: PluginHandlerContext) => Promise<unknown>;
+type StoredSubscriptionInvoker = (
+  input: unknown,
+  context: {
+    paseo: PaseoApi;
+    push: (event: unknown) => Promise<void>;
+    signal: AbortSignal;
+  },
+) => void | Promise<void>;
+
+type HookHandler<Name extends keyof PluginHooks> = (
+  payload: PluginHookPayload<Name>,
+  context: PluginHookContext,
+) => Promise<PluginHookResult<Name>>;
+
+interface MockServerHarness {
+  readonly server: PluginServerContext;
+  readonly hookDisposers: Array<{ readonly name: string; readonly disposed: boolean }>;
+  readonly rpcHandlers: Map<string, StoredRpcInvoker>;
+  readonly subscriptionHandlers: Map<string, StoredSubscriptionInvoker>;
+  readonly registeredSettingsIds: string[];
+  emitHook<Name extends keyof PluginHooks>(
+    name: Name,
+    payload: PluginHookPayload<Name>,
+    paseo?: PaseoApi,
+  ): Promise<void>;
+  invokeRpc<I extends ZodType, O extends ZodType>(
+    contract: PluginRpcContract<I, O>,
+    input: ZodInput<I>,
+    paseo?: PaseoApi,
+  ): Promise<ZodOutput<O>>;
+  startSubscription<I extends ZodType, E extends ZodType>(
+    contract: PluginSubscriptionContract<I, E>,
+    input: ZodInput<I>,
+    paseo?: PaseoApi,
+  ): {
+    events: Array<ZodOutput<E>>;
+    close: () => void;
+    closed: Promise<void>;
+    waitForEventCount: (count: number) => Promise<void>;
+  };
+  updateSettings(next: PluginSettingsValues): Promise<void>;
+}
+
+function createMockServerContext(
+  defaultPaseo: PaseoApi,
+  initialSettings: PluginSettingsValues = DEFAULT_SETTINGS,
+): MockServerHarness {
+  let currentSettings = { ...initialSettings };
+  let revision = 1;
+  const settingsListeners = new Set<
+    (values: PluginSettingsValues, rev: string) => void | Promise<void>
+  >();
+  const registeredSettingsIds: string[] = [];
+
+  const hooksByName = new Map<string, Set<StoredHookInvoker>>();
+  const hookDisposers: Array<{ name: string; disposed: boolean }> = [];
+  const rpcHandlers = new Map<string, StoredRpcInvoker>();
+  const subscriptionHandlers = new Map<string, StoredSubscriptionInvoker>();
+
+  function registerSettings<Schema extends ZodType>(
+    definition: SettingsDefinition<Schema>,
+  ): PluginSettings<Schema> {
+    registeredSettingsIds.push(definition.id);
+    return {
+      read: async () => ({
+        status: "ready",
+        revision: `rev-${revision}`,
+        values: definition.schema.parse(currentSettings),
+      }),
+      subscribe: (listener) => {
+        const wrapper = (values: PluginSettingsValues, rev: string) => {
+          const parsed = definition.schema.safeParse(values);
+          if (parsed.success) {
+            return listener({ status: "ready", revision: rev, values: parsed.data });
+          }
+          return listener({
+            status: "invalid",
+            revision: rev,
+            error: parsed.error.message,
+          });
+        };
+        settingsListeners.add(wrapper);
+        return () => {
+          settingsListeners.delete(wrapper);
+        };
+      },
+    };
+  }
+
+  function addHook<Name extends keyof PluginHooks>(
+    name: Name,
+    handler: HookHandler<Name>,
+  ): () => void {
+    const key = String(name);
+    let set = hooksByName.get(key);
+    if (!set) {
+      set = new Set();
+      hooksByName.set(key, set);
+    }
+    const invoker: StoredHookInvoker = (payload, context) =>
+      Promise.resolve(Reflect.apply(handler, undefined, [payload, context]));
+    set.add(invoker);
+    const tracker = { name: key, disposed: false };
+    hookDisposers.push(tracker);
+    return () => {
+      tracker.disposed = true;
+      set?.delete(invoker);
+    };
+  }
+
+  function handle<InputSchema extends ZodType, EventSchema extends ZodType>(
+    contract: PluginSubscriptionContract<InputSchema, EventSchema>,
+    handler: (
+      input: ZodOutput<InputSchema>,
+      context: PluginSubscriptionContext<ZodInput<EventSchema>>,
+    ) => void | Promise<void>,
+  ): void;
+  function handle<InputSchema extends ZodType, OutputSchema extends ZodType>(
+    contract: PluginRpcContract<InputSchema, OutputSchema>,
+    handler: (
+      input: ZodOutput<InputSchema>,
+      context: PluginHandlerContext,
+    ) => ZodInput<OutputSchema> | Promise<ZodInput<OutputSchema>>,
+  ): void;
+  function handle<InputSchema extends ZodType, PayloadSchema extends ZodType>(
+    contract:
+      | PluginSubscriptionContract<InputSchema, PayloadSchema>
+      | PluginRpcContract<InputSchema, PayloadSchema>,
+    handler:
+      | ((
+          input: ZodOutput<InputSchema>,
+          context: PluginSubscriptionContext<ZodInput<PayloadSchema>>,
+        ) => void | Promise<void>)
+      | ((
+          input: ZodOutput<InputSchema>,
+          context: PluginHandlerContext,
+        ) => ZodInput<PayloadSchema> | Promise<ZodInput<PayloadSchema>>),
+  ): void {
+    if ("event" in contract) {
+      subscriptionHandlers.set(contract.name, async (rawInput, context) => {
+        const parsedInput = contract.input.parse(rawInput);
+        await Promise.resolve(
+          Reflect.apply(handler, undefined, [
+            parsedInput,
+            {
+              paseo: context.paseo,
+              signal: context.signal,
+              push: async (event: unknown) => {
+                contract.event.parse(event);
+                await context.push(event);
+              },
+            },
+          ]),
+        );
+      });
+      return;
+    }
+
+    rpcHandlers.set(contract.name, async (rawInput, context) => {
+      const parsedInput = contract.input.parse(rawInput);
+      const result = await Promise.resolve(
+        Reflect.apply(handler, undefined, [parsedInput, context]),
+      );
+      return contract.output.parse(result);
+    });
+  }
+
+  const server: PluginServerContext = {
+    registerSettings,
+    addHook,
+    on: () => () => undefined,
+    before: () => () => undefined,
+    handle,
+    registerProvider: () => undefined,
+    registerUsageSource: () => undefined,
+    registerWorktreeManager: () => () => undefined,
+    registerTunnelProvider: () => () => undefined,
+    notifications: {
+      send: async () => ({ status: "sent", notificationId: "notif-1" }),
+    },
+  };
+
+  return {
+    server,
+    hookDisposers,
+    rpcHandlers,
+    subscriptionHandlers,
+    registeredSettingsIds,
+    async emitHook<Name extends keyof PluginHooks>(
+      name: Name,
+      payload: PluginHookPayload<Name>,
+      paseo: PaseoApi = defaultPaseo,
+    ): Promise<void> {
+      const listeners = [...(hooksByName.get(String(name)) ?? [])];
+      const controller = new AbortController();
+      for (const listener of listeners) {
+        await listener(payload, { paseo, signal: controller.signal });
+      }
+    },
+    async invokeRpc<I extends ZodType, O extends ZodType>(
+      contract: PluginRpcContract<I, O>,
+      input: ZodInput<I>,
+      paseo: PaseoApi = defaultPaseo,
+    ): Promise<ZodOutput<O>> {
+      const invoker = rpcHandlers.get(contract.name);
+      if (!invoker) {
+        throw new Error(`RPC not registered: ${contract.name}`);
+      }
+      const rawOutput = await invoker(input, { paseo });
+      return contract.output.parse(rawOutput);
+    },
+    startSubscription<I extends ZodType, E extends ZodType>(
+      contract: PluginSubscriptionContract<I, E>,
+      input: ZodInput<I>,
+      paseo: PaseoApi = defaultPaseo,
+    ) {
+      const invoker = subscriptionHandlers.get(contract.name);
+      if (!invoker) {
+        throw new Error(`Subscription not registered: ${contract.name}`);
+      }
+      const controller = new AbortController();
+      const events: Array<ZodOutput<E>> = [];
+      const waiters: Array<() => void> = [];
+      const notify = () => {
+        for (const waiter of [...waiters]) {
+          waiter();
+        }
+      };
+      const push = async (rawEvent: unknown) => {
+        if (controller.signal.aborted) {
+          return;
+        }
+        const parsed = contract.event.parse(rawEvent);
+        events.push(parsed);
+        notify();
+      };
+      const result = Promise.resolve(
+        invoker(input, { paseo, push, signal: controller.signal }),
+      );
+      return {
+        events,
+        close: () => {
+          controller.abort();
+        },
+        closed: result.then(() => undefined),
+        waitForEventCount: (count: number) =>
+          new Promise<void>((resolve, reject) => {
+            if (events.length >= count) {
+              resolve();
+              return;
+            }
+            const timer = setTimeout(() => {
+              reject(new Error(`Timed out waiting for ${count} events (got ${events.length})`));
+            }, 2000);
+            const check = () => {
+              if (events.length >= count) {
+                clearTimeout(timer);
+                const idx = waiters.indexOf(check);
+                if (idx >= 0) {
+                  waiters.splice(idx, 1);
+                }
+                resolve();
+              }
+            };
+            waiters.push(check);
+          }),
+      };
+    },
+    async updateSettings(next) {
+      currentSettings = { ...next };
+      revision += 1;
+      const rev = `rev-${revision}`;
+      for (const listener of [...settingsListeners]) {
+        await listener(next, rev);
+      }
+    },
+  };
+}
+
+interface FakeHermesClientController {
+  readonly config: HermesClientConfig;
+  readonly client: HermesClientLike;
+  readonly disconnectCalls: number;
+  readonly reconnectCalls: number;
+  readonly submitPromptMock: ReturnType<typeof vi.fn<HermesClientLike["submitPrompt"]>>;
+  readonly respondPromptMock: ReturnType<typeof vi.fn<HermesClientLike["respondPrompt"]>>;
+  readonly sendGroupMessageMock: ReturnType<typeof vi.fn<HermesClientLike["sendGroupMessage"]>>;
+  readonly stopGroupMock: ReturnType<typeof vi.fn<HermesClientLike["stopGroup"]>>;
+  readonly continueGroupMock: ReturnType<typeof vi.fn<HermesClientLike["continueGroup"]>>;
+  readonly approveGroupRequestMock: ReturnType<typeof vi.fn<HermesClientLike["approveGroupRequest"]>>;
+  readonly unwatchSessionMock: ReturnType<typeof vi.fn<HermesClientLike["unwatchSession"]>>;
+  emitStatus(status: ConnectionStatus): void;
+  emitEvent(event: HermesGatewayEvent): void;
+  setBots(bots: BotEntry[]): void;
+  setGroups(groups: GroupRoomSummary[]): void;
+  setGroupLog(
+    roomId: string,
+    log: {
+      entries: GroupLogEntry[];
+      approvals: Extract<NeedsYouItem, { kind: "group_approval" }>[];
+      escalation: Extract<NeedsYouItem, { kind: "group_escalation" }> | null;
+    },
+  ): void;
+}
+
+function createFakeHermesClient(config: HermesClientConfig): FakeHermesClientController {
+  const statusListeners = new Set<(status: ConnectionStatus) => void>();
+  const eventListeners = new Set<(event: HermesGatewayEvent) => void>();
+  let status: ConnectionStatus = { kind: "disconnected" };
+  let bots: BotEntry[] = [
+    {
+      connectionId: config.connectionId,
+      profile: "poteto",
+      title: "Poteto",
+      served: true,
+      canonicalSessionId: "bot-chat-poteto",
+      isRunning: false,
+      unreadCount: 0,
+      waitingCount: 0,
+      sessions: [
+        {
+          connectionId: config.connectionId,
+          profile: "poteto",
+          sessionId: "bot-chat-poteto",
+          title: "Bot Chat",
+          isCanonicalBotChat: true,
+          updatedAt: "2026-12-13T08:00:00.000Z",
+          isRunning: false,
+          unreadCount: 0,
+        },
+      ],
+    },
+  ];
+  let groups: GroupRoomSummary[] = [
+    {
+      connectionId: config.connectionId,
+      roomId: "rm1",
+      name: "eng-delivery",
+      members: ["poteto", "pr-bot"],
+      isRunning: false,
+      unreadCount: 0,
+      waitingCount: 0,
+      updatedAt: "2026-12-13T08:00:00.000Z",
+      activeDiscussionEventId: "disc-1",
+    },
+  ];
+  const groupLogs = new Map<
+    string,
+    {
+      entries: GroupLogEntry[];
+      approvals: Extract<NeedsYouItem, { kind: "group_approval" }>[];
+      escalation: Extract<NeedsYouItem, { kind: "group_escalation" }> | null;
+    }
+  >();
+
+  let disconnectCalls = 0;
+  let reconnectCalls = 0;
+
+  const submitPromptMock = vi.fn<HermesClientLike["submitPrompt"]>(async () => undefined);
+  const respondPromptMock = vi.fn<HermesClientLike["respondPrompt"]>(async () => undefined);
+  const sendGroupMessageMock = vi.fn<HermesClientLike["sendGroupMessage"]>(async () => undefined);
+  const stopGroupMock = vi.fn<HermesClientLike["stopGroup"]>(async () => undefined);
+  const continueGroupMock = vi.fn<HermesClientLike["continueGroup"]>(async () => undefined);
+  const approveGroupRequestMock = vi.fn<HermesClientLike["approveGroupRequest"]>(
+    async () => undefined,
+  );
+  const unwatchSessionMock = vi.fn<HermesClientLike["unwatchSession"]>(() => undefined);
+
+  const setStatus = (next: ConnectionStatus) => {
+    status = next;
+    for (const listener of [...statusListeners]) {
+      listener(next);
+    }
+  };
+
+  const client: HermesClientLike = {
+    connect: async () => {
+      setStatus({ kind: "connected", connectedAt: "2026-12-13T08:10:00.000Z" });
+    },
+    disconnect: async () => {
+      disconnectCalls += 1;
+      setStatus({ kind: "disconnected" });
+    },
+    reconnect: async () => {
+      reconnectCalls += 1;
+      setStatus({ kind: "connected", connectedAt: "2026-12-13T08:11:00.000Z" });
+    },
+    getStatus: () => status,
+    onStatus: (listener) => {
+      statusListeners.add(listener);
+      return () => statusListeners.delete(listener);
+    },
+    onEvent: (listener) => {
+      eventListeners.add(listener);
+      return () => eventListeners.delete(listener);
+    },
+    unwatchSession: unwatchSessionMock,
+    listProfiles: async () => bots,
+    listSessions: async (profile) => bots.find((b) => b.profile === profile)?.sessions ?? [],
+    resumeSession: async (profile, sessionId) => ({
+      sessionId,
+      revision: 3,
+      isRunning: false,
+      messages: [
+        {
+          id: "m-1",
+          kind: "assistant",
+          text: `Ready in ${profile}`,
+          createdAt: "2026-12-13T08:00:00.000Z",
+        },
+      ],
+      pendingPrompts: [],
+    }),
+    submitPrompt: submitPromptMock,
+    respondPrompt: respondPromptMock,
+    listGroups: async () => groups,
+    getGroupLog: async (roomId) =>
+      groupLogs.get(roomId) ?? { entries: [], approvals: [], escalation: null },
+    sendGroupMessage: sendGroupMessageMock,
+    stopGroup: stopGroupMock,
+    continueGroup: continueGroupMock,
+    approveGroupRequest: approveGroupRequestMock,
+  };
+
+  return {
+    config,
+    client,
+    get disconnectCalls() {
+      return disconnectCalls;
+    },
+    get reconnectCalls() {
+      return reconnectCalls;
+    },
+    submitPromptMock,
+    respondPromptMock,
+    sendGroupMessageMock,
+    stopGroupMock,
+    continueGroupMock,
+    approveGroupRequestMock,
+    unwatchSessionMock,
+    emitStatus: setStatus,
+    emitEvent: (event) => {
+      for (const listener of [...eventListeners]) {
+        listener(event);
+      }
+    },
+    setBots: (next) => {
+      bots = next;
+    },
+    setGroups: (next) => {
+      groups = next;
+    },
+    setGroupLog: (roomId, log) => {
+      groupLogs.set(roomId, log);
+    },
+  };
+}
+
+describe("PaseoRelayBridge", () => {
+  it("hydrates existing active agents headlessly on start() before any client subscribes", async () => {
+    const reqPending: AgentPermissionRequest = {
+      id: "req-hydrated-1",
+      provider: "antigravity",
+      name: "Bash",
+      kind: "tool",
+      title: "Shell",
+      detail: { type: "shell", command: "npm test" },
+      actions: [
+        { id: "allow_once", label: "Allow Once", behavior: "allow" },
+        { id: "deny", label: "Deny", behavior: "deny" },
+      ],
+    };
+
+    const paseo = createMockPaseoApi({
+      workspaces: [
+        makeWorkspace({
+          id: "ws-untagged",
+          branch: "feat/untagged",
+          gitRuntime: {
+            currentBranch: "feat/untagged",
+            remoteUrl: null,
+            isPaseoOwnedWorktree: true,
+            isDirty: false,
+          },
+          diffStat: { additions: 18, deletions: 4 },
+        }),
+        makeWorkspace({
+          id: "ws-labeled",
+          branch: "pr/42",
+          gitRuntime: {
+            currentBranch: "pr/42",
+            remoteUrl: null,
+            isPaseoOwnedWorktree: true,
+            isDirty: true,
+          },
+          diffStat: { additions: 5, deletions: 1 },
+        }),
+      ],
+      agents: [
+        makeAgentSnapshot({
+          id: "a-untagged",
+          workspaceId: "ws-untagged",
+          title: "Untagged worker",
+          model: "gemini-3-pro",
+          status: "running",
+          labels: {},
+          pendingPermissions: [reqPending],
+        }),
+        makeAgentSnapshot({
+          id: "a-labeled",
+          workspaceId: "ws-labeled",
+          title: "PR reviewer",
+          model: "claude-opus",
+          status: "idle",
+          labels: { "hermes-bot": "pr-bot" },
+          pendingPermissions: [],
+        }),
+        makeAgentSnapshot({
+          id: "a-bg",
+          workspaceId: "ws-untagged",
+          title: "Background helper",
+          background: true,
+        }),
+      ],
+    });
+
+    const serverHarness = createMockServerContext(paseo.api);
+    const coordinator = new RelayCoordinator({
+      syncNotifier: { notifyBotCanonicalChat: vi.fn(async () => undefined) },
+    });
+
+    const bridge = new PaseoRelayBridge({
+      server: serverHarness.server,
+      paseo: paseo.api,
+      coordinator,
+    });
+
+    const stop = await bridge.start();
+    const snapshot = coordinator.getSnapshot();
+
+    expect(snapshot.workers).toHaveLength(2);
+    expect(snapshot.workers).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          agentId: "a-untagged",
+          workspaceId: "ws-untagged",
+          botProfile: "poteto",
+          linkSource: "default_fallback",
+          branch: "feat/untagged",
+          diffStat: { additions: 18, deletions: 4 },
+          pendingCount: 1,
+        }),
+        expect.objectContaining({
+          agentId: "a-labeled",
+          workspaceId: "ws-labeled",
+          botProfile: "pr-bot",
+          linkSource: "label",
+          branch: "pr/42",
+          diffStat: { additions: 5, deletions: 1 },
+          pendingCount: 0,
+        }),
+      ]),
+    );
+    expect(snapshot.needsYou).toHaveLength(1);
+    expect(snapshot.needsYou[0]).toMatchObject({
+      kind: "paseo_permission",
+      agentId: "a-untagged",
+      requestId: "req-hydrated-1",
+      botProfile: "poteto",
+    });
+
+    expect(serverHarness.hookDisposers.map((h) => h.name).sort()).toEqual([
+      "agent.archive.after",
+      "agent.create.after",
+      "agent.permission.after",
+      "agent.permission.before",
+      "agent.turn.after",
+      "agent.turn.before",
+    ]);
+
+    stop();
+    expect(serverHarness.hookDisposers.every((h) => h.disposed)).toBe(true);
+  });
+
+  it("populates needsYou immediately on agent.permission.before and syncs once on agent.permission.after", async () => {
+    const notifyBotCanonicalChat = vi.fn<SyncNotifier["notifyBotCanonicalChat"]>(
+      async () => undefined,
+    );
+    const agent = makeAgentSnapshot({
+      id: "a-live",
+      workspaceId: "ws-1",
+      title: "Fix auth",
+      labels: { "hermes-bot": "poteto" },
+    });
+    const paseo = createMockPaseoApi({
+      agents: [agent],
+      workspaces: [makeWorkspace({ id: "ws-1", branch: "fix/auth" })],
+    });
+    const serverHarness = createMockServerContext(paseo.api);
+    const coordinator = new RelayCoordinator({
+      syncNotifier: { notifyBotCanonicalChat },
+    });
+
+    const bridge = new PaseoRelayBridge({
+      server: serverHarness.server,
+      paseo: paseo.api,
+      coordinator,
+    });
+    const stop = await bridge.start();
+
+    const request: AgentPermissionRequest = {
+      id: "req-native-1",
+      provider: "antigravity",
+      name: "Bash",
+      kind: "tool",
+      title: "Shell",
+      detail: { type: "shell", command: "git status" },
+      actions: [{ id: "allow_once", label: "Allow Once", behavior: "allow" }],
+    };
+
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: {
+        id: "a-live",
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/srv/repo/worktrees/feat-relay",
+        title: "Fix auth",
+        background: false,
+        metadata: {},
+      },
+      request,
+    });
+
+    expect(coordinator.getSnapshot().needsYou).toHaveLength(1);
+    expect(coordinator.getSnapshot().needsYou[0]).toMatchObject({
+      kind: "paseo_permission",
+      requestId: "req-native-1",
+      commandOrDetail: "git status",
+    });
+
+    await serverHarness.emitHook("agent.permission.after", {
+      agent: {
+        id: "a-live",
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/srv/repo/worktrees/feat-relay",
+        title: "Fix auth",
+        background: false,
+        metadata: {},
+      },
+      requestId: "req-native-1",
+      resolution: { behavior: "allow", selectedActionId: "allow_once" },
+    });
+
+    expect(coordinator.getSnapshot().needsYou).toHaveLength(0);
+    expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(1);
+    expect(notifyBotCanonicalChat).toHaveBeenCalledWith(
+      "poteto",
+      expect.stringContaining("Allow (allow_once)"),
+    );
+
+    stop();
+  });
+
+  it("tracks create, turn lifecycle diffStat updates, and archive cleanup via hooks", async () => {
+    const paseo = createMockPaseoApi({
+      workspaces: [makeWorkspace({ id: "ws-dyn", branch: "feat/dyn", diffStat: { additions: 1, deletions: 0 } })],
+    });
+    const serverHarness = createMockServerContext(paseo.api);
+    const coordinator = new RelayCoordinator({
+      syncNotifier: { notifyBotCanonicalChat: vi.fn(async () => undefined) },
+    });
+
+    const bridge = new PaseoRelayBridge({
+      server: serverHarness.server,
+      paseo: paseo.api,
+      coordinator,
+    });
+    const stop = await bridge.start();
+
+    const hookAgent = {
+      id: "a-dyn",
+      workspaceId: "ws-dyn",
+      parentAgentId: null,
+      provider: "antigravity",
+      cwd: "/srv/repo",
+      title: "Dynamic worker",
+      background: false,
+      metadata: {},
+    };
+
+    paseo.agents.set(
+      "a-dyn",
+      makeAgentSnapshot({
+        id: "a-dyn",
+        workspaceId: "ws-dyn",
+        title: "Dynamic worker",
+        status: "initializing",
+        labels: { "hermes-bot": "pr-bot" },
+      }),
+    );
+    await serverHarness.emitHook("agent.create.after", { agent: hookAgent });
+    expect(coordinator.getSnapshot().workers).toEqual([
+      expect.objectContaining({
+        agentId: "a-dyn",
+        botProfile: "pr-bot",
+        linkSource: "label",
+        status: "initializing",
+        diffStat: { additions: 1, deletions: 0 },
+      }),
+    ]);
+
+    paseo.agents.set(
+      "a-dyn",
+      makeAgentSnapshot({
+        id: "a-dyn",
+        workspaceId: "ws-dyn",
+        title: "Dynamic worker",
+        status: "idle",
+        labels: { "hermes-bot": "pr-bot" },
+      }),
+    );
+    paseo.workspaces.set(
+      "ws-dyn",
+      makeWorkspace({ id: "ws-dyn", branch: "feat/dyn", diffStat: { additions: 25, deletions: 6 } }),
+    );
+    await serverHarness.emitHook("agent.turn.after", {
+      agent: hookAgent,
+      turnId: "t1",
+      outcome: { kind: "completed" },
+    });
+    expect(coordinator.getSnapshot().workers[0]).toMatchObject({
+      status: "idle",
+      diffStat: { additions: 25, deletions: 6 },
+    });
+
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: hookAgent,
+      request: {
+        id: "req-arch",
+        provider: "antigravity",
+        name: "Bash",
+        kind: "tool",
+      },
+    });
+    expect(coordinator.getSnapshot().needsYou).toHaveLength(1);
+
+    await serverHarness.emitHook("agent.archive.after", {
+      agent: hookAgent,
+      archivedAt: "2026-12-13T09:00:00.000Z",
+    });
+    expect(coordinator.getSnapshot().workers).toEqual([]);
+    expect(coordinator.getSnapshot().needsYou).toEqual([]);
+
+    stop();
+  });
+
+  it("resolvePermission forwards selectedActionId, deduplicates with agent.permission.after, and respects syncAllowOnce", async () => {
+    const notifyBotCanonicalChat = vi.fn<SyncNotifier["notifyBotCanonicalChat"]>(
+      async () => undefined,
+    );
+    const agent = makeAgentSnapshot({ id: "a-1", workspaceId: "ws-1", title: "Worker A" });
+    const paseo = createMockPaseoApi({
+      agents: [agent],
+      workspaces: [makeWorkspace({ id: "ws-1", branch: "feat/a" })],
+    });
+    const serverHarness = createMockServerContext(paseo.api);
+    const coordinator = new RelayCoordinator({
+      syncNotifier: { notifyBotCanonicalChat },
+    });
+
+    const bridge = new PaseoRelayBridge({
+      server: serverHarness.server,
+      paseo: paseo.api,
+      coordinator,
+    });
+    const stop = await bridge.start();
+
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: {
+        id: "a-1",
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/srv/repo",
+        title: "Worker A",
+        background: false,
+        metadata: {},
+      },
+      request: {
+        id: "req-ui-1",
+        provider: "antigravity",
+        name: "ExitPlanMode",
+        kind: "plan",
+        title: "Plan review",
+        detail: { type: "plan", text: "# Plan" },
+        actions: [{ id: "implement", label: "Implement", behavior: "allow", intent: "implement" }],
+      },
+    });
+
+    const result = await bridge.resolvePermission({
+      agentId: "a-1",
+      requestId: "req-ui-1",
+      behavior: "allow",
+      selectedActionId: "implement",
+    });
+
+    expect(result).toEqual({ synced: true });
+    expect(paseo.respondToPermissionMock).toHaveBeenCalledWith("a-1", {
+      requestId: "req-ui-1",
+      response: { behavior: "allow", selectedActionId: "implement" },
+    });
+
+    await serverHarness.emitHook("agent.permission.after", {
+      agent: {
+        id: "a-1",
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/srv/repo",
+        title: "Worker A",
+        background: false,
+        metadata: {},
+      },
+      requestId: "req-ui-1",
+      resolution: { behavior: "allow", selectedActionId: "implement" },
+    });
+
+    expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(1);
+    expect(notifyBotCanonicalChat).toHaveBeenCalledWith(
+      "poteto",
+      expect.stringContaining("Allow (implement)"),
+    );
+
+    coordinator.updateSettings({ ...DEFAULT_SETTINGS, syncAllowOnce: false });
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: {
+        id: "a-1",
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/srv/repo",
+        title: "Worker A",
+        background: false,
+        metadata: {},
+      },
+      request: {
+        id: "req-once-skip",
+        provider: "antigravity",
+        name: "Bash",
+        kind: "tool",
+        actions: [{ id: "allow_once", label: "Allow Once", behavior: "allow" }],
+      },
+    });
+
+    expect(
+      await bridge.resolvePermission({
+        agentId: "a-1",
+        requestId: "req-once-skip",
+        behavior: "allow",
+        selectedActionId: "allow_once",
+      }),
+    ).toEqual({ synced: false });
+    expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(1);
+
+    stop();
+  });
+
+  it("answerQuestion skips fallback when agent.turn.before fires within turnStartGraceMs", async () => {
+    const notifyBotCanonicalChat = vi.fn<SyncNotifier["notifyBotCanonicalChat"]>(
+      async () => undefined,
+    );
+    const agent = makeAgentSnapshot({ id: "a-q-ok", workspaceId: "ws-1", title: "Question OK" });
+    const paseo = createMockPaseoApi({
+      agents: [agent],
+      workspaces: [makeWorkspace({ id: "ws-1" })],
+    });
+    const serverHarness = createMockServerContext(paseo.api);
+    const coordinator = new RelayCoordinator({
+      syncNotifier: { notifyBotCanonicalChat },
+    });
+
+    paseo.respondToPermissionMock.mockImplementationOnce(async () => {
+      setTimeout(() => {
+        void serverHarness.emitHook("agent.turn.before", {
+          agent: {
+            id: "a-q-ok",
+            workspaceId: "ws-1",
+            parentAgentId: null,
+            provider: "antigravity",
+            cwd: "/srv/repo",
+            title: "Question OK",
+            background: false,
+            metadata: {},
+          },
+          turnId: "turn-2",
+        });
+      }, 5);
+    });
+
+    const bridge = new PaseoRelayBridge({
+      server: serverHarness.server,
+      paseo: paseo.api,
+      coordinator,
+      turnStartGraceMs: 50,
+    });
+    const stop = await bridge.start();
+
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: {
+        id: "a-q-ok",
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/srv/repo",
+        title: "Question OK",
+        background: false,
+        metadata: {},
+      },
+      request: {
+        id: "req-q-ok",
+        provider: "antigravity",
+        name: "ask_question",
+        kind: "question",
+        input: {
+          questions: [
+            {
+              header: "DB",
+              question: "Which DB?",
+              options: [{ label: "Postgres" }, { label: "SQLite" }],
+            },
+          ],
+        },
+      },
+    });
+
+    const res = await bridge.answerQuestion({
+      agentId: "a-q-ok",
+      requestId: "req-q-ok",
+      answers: [{ selectedOptions: ["Postgres"] }],
+    });
+
+    expect(res).toEqual({ synced: true });
+    expect(paseo.respondToPermissionMock).toHaveBeenCalledTimes(1);
+    expect(paseo.respondToPermissionMock).toHaveBeenCalledWith("a-q-ok", {
+      requestId: "req-q-ok",
+      response: {
+        behavior: "allow",
+        updatedInput: {
+          questions: [
+            {
+              header: "DB",
+              question: "Which DB?",
+              options: [{ label: "Postgres" }, { label: "SQLite" }],
+            },
+          ],
+          answers: {
+            DB: "Postgres",
+            "Which DB?": "Postgres",
+          },
+        },
+      },
+    });
+    expect(paseo.sendPromptMock).not.toHaveBeenCalled();
+    expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(1);
+    expect(notifyBotCanonicalChat).toHaveBeenCalledWith(
+      "poteto",
+      expect.stringContaining("Answer:"),
+    );
+
+    stop();
+  });
+
+  it("answerQuestion falls back to deny + sendPrompt when respondToPermission throws or no turn starts within turnStartGraceMs", async () => {
+    const notifyBotCanonicalChat = vi.fn<SyncNotifier["notifyBotCanonicalChat"]>(
+      async () => undefined,
+    );
+    const agent = makeAgentSnapshot({ id: "a-stall", workspaceId: "ws-1", title: "Antigravity" });
+    const paseo = createMockPaseoApi({
+      agents: [agent],
+      workspaces: [makeWorkspace({ id: "ws-1" })],
+    });
+    const serverHarness = createMockServerContext(paseo.api);
+    const coordinator = new RelayCoordinator({
+      syncNotifier: { notifyBotCanonicalChat },
+    });
+
+    const bridge = new PaseoRelayBridge({
+      server: serverHarness.server,
+      paseo: paseo.api,
+      coordinator,
+      turnStartGraceMs: 20,
+    });
+    const stop = await bridge.start();
+
+    const hookAgent = {
+      id: "a-stall",
+      workspaceId: "ws-1",
+      parentAgentId: null,
+      provider: "antigravity",
+      cwd: "/srv/repo",
+      title: "Antigravity",
+      background: false,
+      metadata: {},
+    };
+
+    paseo.respondToPermissionMock.mockImplementationOnce(async () => {
+      await serverHarness.emitHook("agent.permission.after", {
+        agent: hookAgent,
+        requestId: "req-q-stall",
+        resolution: { behavior: "allow" },
+      });
+    });
+
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: hookAgent,
+      request: {
+        id: "req-q-stall",
+        provider: "antigravity",
+        name: "ask_question",
+        kind: "question",
+        input: { questions: [{ question: "Target environment?", options: [{ label: "staging" }] }] },
+      },
+    });
+
+    await bridge.answerQuestion({
+      agentId: "a-stall",
+      requestId: "req-q-stall",
+      answers: [{ selectedOptions: ["staging"], customText: "use dry-run" }],
+    });
+
+    expect(paseo.respondToPermissionMock).toHaveBeenNthCalledWith(1, "a-stall", {
+      requestId: "req-q-stall",
+      response: expect.objectContaining({ behavior: "allow" }),
+    });
+    expect(paseo.respondToPermissionMock).toHaveBeenNthCalledWith(2, "a-stall", {
+      requestId: "req-q-stall",
+      response: {
+        behavior: "deny",
+        message: "Target environment?: staging; use dry-run",
+      },
+    });
+    expect(paseo.sendPromptMock).toHaveBeenCalledWith(
+      "a-stall",
+      "Target environment?: staging; use dry-run",
+    );
+    expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(1);
+    expect(notifyBotCanonicalChat).toHaveBeenCalledWith(
+      "poteto",
+      expect.stringContaining("Target environment?: staging; use dry-run"),
+    );
+
+    paseo.respondToPermissionMock.mockRejectedValueOnce(new Error("updatedInput unsupported"));
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: hookAgent,
+      request: {
+        id: "req-q-throw",
+        provider: "antigravity",
+        name: "ask_question",
+        kind: "question",
+        input: { questions: [{ question: "Proceed?" }] },
+      },
+    });
+
+    await bridge.answerQuestion({
+      agentId: "a-stall",
+      requestId: "req-q-throw",
+      answers: [{ selectedOptions: [], customText: "yes proceed" }],
+    });
+
+    expect(paseo.respondToPermissionMock).toHaveBeenLastCalledWith("a-stall", {
+      requestId: "req-q-throw",
+      response: { behavior: "deny", message: "Proceed?: yes proceed" },
+    });
+    expect(paseo.sendPromptMock).toHaveBeenLastCalledWith("a-stall", "Proceed?: yes proceed");
+    expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(2);
+
+    stop();
+  });
+
+  it("retries failed initial hydration and prevents resurrecting permissions settled mid-hydration", async () => {
+    const notifyBotCanonicalChat = vi.fn<SyncNotifier["notifyBotCanonicalChat"]>(
+      async () => undefined,
+    );
+    const reqMid: AgentPermissionRequest = {
+      id: "req-mid",
+      provider: "antigravity",
+      name: "Bash",
+      kind: "tool",
+      title: "Shell",
+    };
+    const paseo = createMockPaseoApi({
+      agents: [
+        makeAgentSnapshot({
+          id: "a-mid",
+          workspaceId: "ws-1",
+          pendingPermissions: [reqMid],
+        }),
+      ],
+      workspaces: [makeWorkspace({ id: "ws-1" })],
+    });
+
+    const originalList = paseo.api.agents.list;
+    let releaseSecondCall!: () => void;
+    const secondCallGate = new Promise<void>((resolve) => {
+      releaseSecondCall = resolve;
+    });
+    let callCount = 0;
+
+    function gatedList(
+      options: PaseoAgentListOptions & { subscribe: {} },
+    ): Promise<
+      PaseoAgentListResult & {
+        subscriptionId: string;
+        subscription: OwnedSubscription<PaseoAgentListResult>;
+      }
+    >;
+    function gatedList(options?: PaseoAgentListOptions): Promise<PaseoAgentListResult>;
+    function gatedList(
+      options?: PaseoAgentListOptions & { subscribe?: {} },
+    ): Promise<PaseoAgentListResult> {
+      if (options?.subscribe) {
+        return notImplemented("agents.list(subscribe)");
+      }
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.reject(new Error("daemon warming up"));
+      }
+      if (callCount === 2) {
+        return secondCallGate.then(() => originalList(options));
+      }
+      return originalList(options);
+    }
+
+    const gatedApi: PaseoApi = {
+      ...paseo.api,
+      agents: {
+        ...paseo.api.agents,
+        list: gatedList,
+      },
+    };
+
+    const serverHarness = createMockServerContext(gatedApi);
+    const coordinator = new RelayCoordinator({
+      syncNotifier: { notifyBotCanonicalChat },
+    });
+
+    const bridge = new PaseoRelayBridge({
+      server: serverHarness.server,
+      paseo: gatedApi,
+      coordinator,
+    });
+
+    await expect(bridge.start()).rejects.toThrow("daemon warming up");
+
+    const retryPromise = bridge.ensureHydrated(gatedApi);
+    await serverHarness.emitHook("agent.permission.after", {
+      agent: {
+        id: "a-mid",
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/srv/repo",
+        title: "Worker",
+        background: false,
+        metadata: {},
+      },
+      requestId: "req-mid",
+      resolution: { behavior: "allow" },
+    });
+    releaseSecondCall();
+    await retryPromise;
+
+    expect(coordinator.getSnapshot().workers).toHaveLength(1);
+    expect(coordinator.getSnapshot().needsYou).toEqual([]);
+    expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("index.server.ts createServerPlugin", () => {
+  it("registers RELAY_SETTINGS, all RPCs, and all subscriptions, handles settings restarts, Paseo/Hermes RPCs, and cleans up", async () => {
+    const paseo = createMockPaseoApi({
+      agents: [
+        makeAgentSnapshot({ id: "a-1", workspaceId: "ws-1", title: "Worker 1", labels: {} }),
+      ],
+      workspaces: [makeWorkspace({ id: "ws-1", branch: "feat/one" })],
+    });
+    const serverHarness = createMockServerContext(paseo.api);
+    const createdClients: FakeHermesClientController[] = [];
+
+    const cleanup = createServerPlugin(serverHarness.server, {
+      refreshIntervalMs: 0,
+      turnStartGraceMs: 15,
+      createHermesClient: (config) => {
+        const fake = createFakeHermesClient(config);
+        fake.setGroupLog("rm1", {
+          entries: [
+            {
+              id: "e-1",
+              roomId: "rm1",
+              seq: 1,
+              kind: "message",
+              sender: "pr-bot",
+              senderRole: "bot",
+              text: "@user ready for review",
+              mentions: ["user"],
+              isUserEscalation: true,
+              createdAt: "2026-12-13T08:05:00.000Z",
+            },
+          ],
+          approvals: [],
+          escalation: {
+            id: "esc-1",
+            kind: "group_escalation",
+            connectionId: config.connectionId,
+            roomId: "rm1",
+            roomName: "eng-delivery",
+            seq: 1,
+            sender: "pr-bot",
+            summary: "@user ready for review",
+            createdAt: "2026-12-13T08:05:00.000Z",
+          },
+        });
+        createdClients.push(fake);
+        return fake.client;
+      },
+    });
+
+    expect(serverHarness.registeredSettingsIds).toEqual(["relay"]);
+    expect([...serverHarness.rpcHandlers.keys()].sort()).toEqual(
+      [
+        RPC_GET_SNAPSHOT.name,
+        RPC_SEND_BOT_MESSAGE.name,
+        RPC_SEND_GROUP_MESSAGE.name,
+        RPC_GROUP_CONTROL.name,
+        RPC_RESOLVE_PASEO_PERMISSION.name,
+        RPC_ANSWER_PASEO_QUESTION.name,
+        RPC_RESOLVE_HERMES_PROMPT.name,
+        RPC_RESOLVE_GROUP_APPROVAL.name,
+        RPC_DISMISS_ESCALATION.name,
+        RPC_RECONNECT_HERMES.name,
+      ].sort(),
+    );
+    expect([...serverHarness.subscriptionHandlers.keys()].sort()).toEqual(
+      [SUB_RELAY_STATE.name, SUB_BOT_SESSION.name, SUB_GROUP_ROOM.name].sort(),
+    );
+
+    await vi.waitFor(() => {
+      expect(createdClients).toHaveLength(1);
+      expect(createdClients[0]?.client.getStatus().kind).toBe("connected");
+    });
+
+    // Hydrates via context.paseo on first RPC_GET_SNAPSHOT even without deps.paseo.
+    const initialSnapshot = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+    expect(initialSnapshot.connection.kind).toBe("connected");
+    expect(initialSnapshot.bots[0]?.profile).toBe("poteto");
+    expect(initialSnapshot.workers[0]?.agentId).toBe("a-1");
+    expect(initialSnapshot.needsYou).toEqual([
+      expect.objectContaining({ kind: "group_escalation", roomId: "rm1", seq: 1 }),
+    ]);
+
+    // SUB_RELAY_STATE pushes initial snapshot and live updates until aborted.
+    const relaySub = serverHarness.startSubscription(SUB_RELAY_STATE, {});
+    await relaySub.waitForEventCount(1);
+    expect(relaySub.events[0]?.needsYou).toHaveLength(1);
+
+    // RPC_SEND_GROUP_MESSAGE immediately clears active group_escalation for roomId.
+    const sendGroupRes = await serverHarness.invokeRpc(RPC_SEND_GROUP_MESSAGE, {
+      roomId: "rm1",
+      text: "Looks good, ship it",
+      eventId: "ev-user-1",
+    });
+    expect(sendGroupRes).toEqual({ ok: true, eventId: "ev-user-1" });
+    expect(createdClients[0]?.sendGroupMessageMock).toHaveBeenCalledWith(
+      "rm1",
+      "Looks good, ship it",
+      "ev-user-1",
+    );
+    await relaySub.waitForEventCount(2);
+    expect(relaySub.events.at(-1)?.needsYou).toEqual([]);
+    relaySub.close();
+
+    // RPC_RESOLVE_PASEO_PERMISSION & RPC_ANSWER_PASEO_QUESTION sync once to canonical Bot Chat.
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: {
+        id: "a-1",
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/srv/repo",
+        title: "Worker 1",
+        background: false,
+        metadata: {},
+      },
+      request: {
+        id: "req-rpc-perm",
+        provider: "antigravity",
+        name: "Bash",
+        kind: "tool",
+        title: "Shell",
+        actions: [{ id: "allow_once", label: "Allow Once", behavior: "allow" }],
+      },
+    });
+    expect(
+      await serverHarness.invokeRpc(RPC_RESOLVE_PASEO_PERMISSION, {
+        agentId: "a-1",
+        requestId: "req-rpc-perm",
+        behavior: "allow",
+        selectedActionId: "allow_once",
+      }),
+    ).toEqual({ ok: true, synced: true });
+    expect(createdClients[0]?.submitPromptMock).toHaveBeenCalledWith(
+      "poteto",
+      "bot-chat-poteto",
+      expect.stringContaining("Allow (allow_once)"),
+    );
+
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: {
+        id: "a-1",
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/srv/repo",
+        title: "Worker 1",
+        background: false,
+        metadata: {},
+      },
+      request: {
+        id: "req-rpc-q",
+        provider: "antigravity",
+        name: "ask_question",
+        kind: "question",
+        input: { questions: [{ question: "Deploy target?" }] },
+      },
+    });
+    expect(
+      await serverHarness.invokeRpc(RPC_ANSWER_PASEO_QUESTION, {
+        agentId: "a-1",
+        requestId: "req-rpc-q",
+        answers: [{ selectedOptions: [], customText: "canary" }],
+      }),
+    ).toEqual({ ok: true, synced: true });
+    expect(paseo.sendPromptMock).toHaveBeenCalledWith("a-1", "Deploy target?: canary");
+
+    // RPC_SEND_BOT_MESSAGE, RPC_GROUP_CONTROL, RPC_RESOLVE_HERMES_PROMPT, RPC_RESOLVE_GROUP_APPROVAL, RPC_DISMISS_ESCALATION.
+    expect(
+      await serverHarness.invokeRpc(RPC_SEND_BOT_MESSAGE, {
+        profile: "poteto",
+        sessionId: "bot-chat-poteto",
+        text: "Status?",
+        submissionId: "sub-1",
+      }),
+    ).toEqual({ ok: true, submissionId: "sub-1" });
+    expect(createdClients[0]?.submitPromptMock).toHaveBeenCalledWith(
+      "poteto",
+      "bot-chat-poteto",
+      "Status?",
+      "sub-1",
+    );
+
+    await serverHarness.invokeRpc(RPC_GROUP_CONTROL, { action: "stop", roomId: "rm1" });
+    expect(createdClients[0]?.stopGroupMock).toHaveBeenCalledWith("rm1", undefined);
+    await serverHarness.invokeRpc(RPC_GROUP_CONTROL, { action: "continue", roomId: "rm1" });
+    expect(createdClients[0]?.continueGroupMock).toHaveBeenCalledWith("rm1", "disc-1");
+
+    await serverHarness.invokeRpc(RPC_RESOLVE_HERMES_PROMPT, {
+      promptKind: "clarify",
+      profile: "poteto",
+      sessionId: "bot-chat-poteto",
+      promptId: "hp-2",
+      answer: "Use staging",
+    });
+    expect(createdClients[0]?.respondPromptMock).toHaveBeenCalledWith(
+      "poteto",
+      "bot-chat-poteto",
+      "hp-2",
+      "clarify",
+      { answer: "Use staging" },
+    );
+
+    await serverHarness.invokeRpc(RPC_RESOLVE_GROUP_APPROVAL, {
+      roomId: "rm1",
+      memberId: "poteto",
+      taskId: "t1",
+      executionGeneration: 2,
+      requestId: "ap-1",
+      choice: "once",
+    });
+    expect(createdClients[0]?.approveGroupRequestMock).toHaveBeenCalledWith({
+      roomId: "rm1",
+      memberId: "poteto",
+      taskId: "t1",
+      executionGeneration: 2,
+      requestId: "ap-1",
+      choice: "once",
+    });
+
+    await serverHarness.invokeRpc(RPC_DISMISS_ESCALATION, { roomId: "rm1", seq: 5 });
+
+    // SUB_BOT_SESSION attaches resumeSession, updates botPrompts, forwards matching events, and unwatches only on last close.
+    const botSub1 = serverHarness.startSubscription(SUB_BOT_SESSION, {
+      profile: "poteto",
+      sessionId: "bot-chat-poteto",
+    });
+    const botSub2 = serverHarness.startSubscription(SUB_BOT_SESSION, {
+      profile: "poteto",
+      sessionId: "bot-chat-poteto",
+    });
+    await botSub1.waitForEventCount(1);
+    await botSub2.waitForEventCount(1);
+    expect(botSub1.events[0]).toMatchObject({
+      kind: "snapshot",
+      profile: "poteto",
+      sessionId: "bot-chat-poteto",
+    });
+
+    createdClients[0]?.emitEvent({
+      kind: "session_event",
+      profile: "poteto",
+      sessionId: "bot-chat-poteto",
+      event: {
+        kind: "prompt_pending",
+        profile: "poteto",
+        sessionId: "bot-chat-poteto",
+        prompt: {
+          id: "hp-live-id",
+          kind: "hermes_prompt",
+          connectionId: "zotDebian",
+          profile: "poteto",
+          sessionId: "bot-chat-poteto",
+          promptId: "hp-live",
+          promptKind: "approval",
+          summary: "Run pytest",
+          createdAt: "2026-12-13T08:06:00.000Z",
+        },
+      },
+    });
+    expect(
+      (await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {})).needsYou.some(
+        (item) => item.kind === "hermes_prompt" && item.promptId === "hp-live",
+      ),
+    ).toBe(true);
+
+    createdClients[0]?.emitEvent({
+      kind: "session_event",
+      profile: "poteto",
+      sessionId: "other-session",
+      event: {
+        kind: "text_delta",
+        profile: "poteto",
+        sessionId: "other-session",
+        messageId: "m-other",
+        delta: "ignored",
+      },
+    });
+    createdClients[0]?.emitEvent({
+      kind: "session_event",
+      profile: "poteto",
+      sessionId: "bot-chat-poteto",
+      event: {
+        kind: "text_delta",
+        profile: "poteto",
+        sessionId: "bot-chat-poteto",
+        messageId: "m-live",
+        delta: "hello",
+      },
+    });
+    await botSub1.waitForEventCount(3);
+    await botSub2.waitForEventCount(3);
+    expect(botSub1.events[2]).toMatchObject({ kind: "text_delta", delta: "hello" });
+
+    botSub1.close();
+    await botSub1.closed;
+    expect(createdClients[0]?.unwatchSessionMock).not.toHaveBeenCalled();
+
+    botSub2.close();
+    await botSub2.closed;
+    expect(createdClients[0]?.unwatchSessionMock).toHaveBeenCalledWith(
+      "poteto",
+      "bot-chat-poteto",
+    );
+
+    // SUB_GROUP_ROOM pushes snapshot then live entries_append on groups_changed.
+    const groupSub = serverHarness.startSubscription(SUB_GROUP_ROOM, { roomId: "rm1" });
+    await groupSub.waitForEventCount(1);
+    expect(groupSub.events[0]).toMatchObject({ kind: "snapshot", roomId: "rm1" });
+
+    createdClients[0]?.setGroupLog("rm1", {
+      entries: [
+        {
+          id: "e-1",
+          roomId: "rm1",
+          seq: 1,
+          kind: "message",
+          sender: "pr-bot",
+          senderRole: "bot",
+          text: "@user ready for review",
+          mentions: ["user"],
+          isUserEscalation: true,
+          createdAt: "2026-12-13T08:05:00.000Z",
+        },
+        {
+          id: "e-2",
+          roomId: "rm1",
+          seq: 2,
+          kind: "message",
+          sender: "poteto",
+          senderRole: "bot",
+          text: "Merged PR #12",
+          mentions: [],
+          isUserEscalation: false,
+          createdAt: "2026-12-13T08:06:00.000Z",
+        },
+      ],
+      approvals: [],
+      escalation: null,
+    });
+    createdClients[0]?.emitEvent({ kind: "groups_changed", roomIds: ["rm1"] });
+    await groupSub.waitForEventCount(2);
+    expect(groupSub.events[1]).toMatchObject({
+      kind: "entries_append",
+      roomId: "rm1",
+      entries: [expect.objectContaining({ id: "e-2", seq: 2 })],
+    });
+    groupSub.close();
+
+    // Settings change affecting host/mode restarts Hermes client.
+    await serverHarness.updateSettings({
+      ...DEFAULT_SETTINGS,
+      transportMode: "local",
+      sshHost: "localhost",
+    });
+    await vi.waitFor(() => {
+      expect(createdClients).toHaveLength(2);
+      expect(createdClients[0]?.disconnectCalls).toBe(1);
+      expect(createdClients[1]?.config.mode).toBe("local");
+      expect(createdClients[1]?.client.getStatus().kind).toBe("connected");
+    });
+
+    const reconnectRes = await serverHarness.invokeRpc(RPC_RECONNECT_HERMES, {});
+    expect(reconnectRes.status.kind).toBe("connected");
+    expect(createdClients[1]?.reconnectCalls).toBe(1);
+
+    // RPC_DISMISS_ESCALATION clears escalation live on an open SUB_GROUP_ROOM stream.
+    createdClients[1]?.setGroupLog("rm1", {
+      entries: [
+        {
+          id: "e-esc",
+          roomId: "rm1",
+          seq: 10,
+          kind: "message",
+          sender: "pr-bot",
+          senderRole: "bot",
+          text: "@user check CI",
+          mentions: ["user"],
+          isUserEscalation: true,
+          createdAt: "2026-12-13T08:12:00.000Z",
+        },
+      ],
+      approvals: [],
+      escalation: {
+        id: "esc-10",
+        kind: "group_escalation",
+        connectionId: "local",
+        roomId: "rm1",
+        roomName: "eng-delivery",
+        seq: 10,
+        sender: "pr-bot",
+        summary: "@user check CI",
+        createdAt: "2026-12-13T08:12:00.000Z",
+      },
+    });
+    const liveGroupSub = serverHarness.startSubscription(SUB_GROUP_ROOM, { roomId: "rm1" });
+    await liveGroupSub.waitForEventCount(1);
+    expect(liveGroupSub.events[0]).toMatchObject({
+      kind: "snapshot",
+      escalation: expect.objectContaining({ seq: 10 }),
+    });
+    await serverHarness.invokeRpc(RPC_DISMISS_ESCALATION, { roomId: "rm1", seq: 10 });
+    await liveGroupSub.waitForEventCount(2);
+    expect(liveGroupSub.events[1]).toMatchObject({
+      kind: "entries_append",
+      entries: [],
+      escalation: null,
+    });
+    liveGroupSub.close();
+
+    // Active SUB_BOT_SESSION re-attaches seamlessly on transport settings change.
+    const liveBotSub = serverHarness.startSubscription(SUB_BOT_SESSION, {
+      profile: "poteto",
+      sessionId: "bot-chat-poteto",
+    });
+    await liveBotSub.waitForEventCount(1);
+    await serverHarness.updateSettings({
+      ...DEFAULT_SETTINGS,
+      transportMode: "ssh",
+      sshHost: "zotDebian-2",
+    });
+    await liveBotSub.waitForEventCount(2);
+    expect(liveBotSub.events[1]).toMatchObject({
+      kind: "snapshot",
+      profile: "poteto",
+      sessionId: "bot-chat-poteto",
+    });
+    liveBotSub.close();
+    await liveBotSub.closed;
+
+    await cleanup();
+    expect(createdClients[2]?.disconnectCalls).toBe(1);
+    expect(serverHarness.hookDisposers.every((h) => h.disposed)).toBe(true);
+  });
+
+  it("default contribute(server) export returns a synchronous PluginCleanup and registers everything", async () => {
+    const paseo = createMockPaseoApi();
+    const serverHarness = createMockServerContext(paseo.api, {
+      ...DEFAULT_SETTINGS,
+      transportMode: "local",
+      sshHost: "127.0.0.1",
+      hermesCommand: "false",
+    });
+
+    const cleanup = contribute(serverHarness.server);
+    expect(typeof cleanup).toBe("function");
+    expect(serverHarness.registeredSettingsIds).toEqual(["relay"]);
+    expect(serverHarness.hookDisposers).toHaveLength(6);
+
+    await cleanup();
+    expect(serverHarness.hookDisposers.every((h) => h.disposed)).toBe(true);
+  });
+});
