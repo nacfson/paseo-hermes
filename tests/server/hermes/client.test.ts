@@ -328,7 +328,10 @@ describe("HermesGatewayClient", () => {
     };
 
     gateway.setHttpHandler((req, res) => {
-      if (req.url === "/api/sessions?profile=poteto") {
+      if (
+        req.url ===
+        "/api/sessions?profile=poteto&limit=30&exclude_sources=cron&min_messages=1&archived=exclude&order=recent"
+      ) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -369,7 +372,7 @@ describe("HermesGatewayClient", () => {
     expect(gateway.httpCalls).toHaveLength(1);
     expect(gateway.httpCalls[0]).toEqual({
       method: "GET",
-      url: "/api/sessions?profile=poteto",
+      url: "/api/sessions?profile=poteto&limit=30&exclude_sources=cron&min_messages=1&archived=exclude&order=recent",
       ticketHeader: "tkt-http-poteto-2",
       originHeader: undefined,
     });
@@ -1564,7 +1567,12 @@ describe("HermesGatewayClient", () => {
     cleanups.push(() => gateway.close());
 
     gateway.setHttpHandler((req, res) => {
-      if (req.url === "/api/sessions?profile=poteto" || req.url === "/api/sessions?profile=pr-bot") {
+      if (
+        req.url ===
+          "/api/sessions?profile=poteto&limit=30&exclude_sources=cron&min_messages=1&archived=exclude&order=recent" ||
+        req.url ===
+          "/api/sessions?profile=pr-bot&limit=30&exclude_sources=cron&min_messages=1&archived=exclude&order=recent"
+      ) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ object: "list", data: [] }));
         return;
@@ -1729,5 +1737,55 @@ describe("HermesGatewayClient", () => {
     await client.reconnect();
     expect(statusDuringClose).toBe("disconnected");
     expect(client.getStatus().kind).toBe("connected");
+  });
+
+  it("calls profiles.get_asset via getProfileAsset and validates allowed image data URLs", async () => {
+    const gateway = await createMockGatewayHarness();
+    cleanups.push(() => gateway.close());
+
+    let nextAssetResult: unknown = {
+      found: true,
+      mime: "image/png",
+      size: 3,
+      data: "AQID",
+    };
+    gateway.setRpcHandler((method) => {
+      if (method === "profiles.get_asset") {
+        return nextAssetResult;
+      }
+      return {};
+    });
+
+    const broker = new FakeBroker({ host: "127.0.0.1", port: gateway.port });
+    const client = new HermesGatewayClient(
+      { connectionId: "local", mode: "local", sshHost: "" },
+      { createBroker: () => broker },
+    );
+    cleanups.push(() => client.disconnect());
+
+    await client.connect();
+
+    await expect(client.getProfileAsset("poteto")).resolves.toBe(
+      "data:image/png;base64,AQID",
+    );
+    expect(gateway.rpcCalls.at(-1)).toMatchObject({
+      method: "profiles.get_asset",
+      params: { name: "poteto", asset: "avatar" },
+    });
+
+    nextAssetResult = { found: false };
+    await expect(client.getProfileAsset("poteto", "avatar")).resolves.toBeNull();
+
+    nextAssetResult = {
+      found: true,
+      mime: "image/svg+xml",
+      size: 12,
+      data: "PHN2Zz48L3N2Zz4=",
+    };
+    await expect(client.getProfileAsset("poteto")).resolves.toBeNull();
+
+    await expect(client.getProfileAsset("   ")).rejects.toMatchObject({
+      code: "invalid_params",
+    });
   });
 });

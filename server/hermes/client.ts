@@ -12,6 +12,7 @@ import type {
 import {
   parseGroupLog,
   parseGroupsList,
+  parseProfileAssetResult,
   parseProfilesList,
   parseSessionResumeSnapshot,
   parseSessionStreamFrame,
@@ -460,7 +461,7 @@ export class HermesGatewayClient {
     );
   }
 
-  /** Lists persisted sessions for one profile via authenticated `native-http` `GET /api/sessions`. */
+  /** Lists recent non-cron persisted sessions for one profile via authenticated `native-http` `GET /api/sessions`. */
   async listSessions(profile: string): Promise<BotSessionSummary[]> {
     const trimmed = profile.trim();
     if (!trimmed) {
@@ -468,10 +469,27 @@ export class HermesGatewayClient {
     }
     const { ticket } = await this.mintHttpTicket(trimmed);
     const raw = await this.httpGetJson(
-      `/api/sessions?profile=${encodeURIComponent(trimmed)}`,
+      `/api/sessions?profile=${encodeURIComponent(trimmed)}&limit=30&exclude_sources=cron&min_messages=1&archived=exclude&order=recent`,
       ticket,
     );
     return parseSessionsList(raw, this.config.connectionId, trimmed);
+  }
+
+  /** Fetches and validates a profile asset (such as `"avatar"`) via `profiles.get_asset`. */
+  async getProfileAsset(profile: string, asset = "avatar"): Promise<string | null> {
+    const trimmed = profile.trim();
+    if (!trimmed) {
+      throw new HermesGatewayError("invalid_params", "profile must be non-empty");
+    }
+    const trimmedAsset = asset.trim();
+    if (!trimmedAsset) {
+      throw new HermesGatewayError("invalid_params", "asset must be non-empty");
+    }
+    const raw = await this.sendRpc("profiles.get_asset", {
+      name: trimmed,
+      asset: trimmedAsset,
+    });
+    return parseProfileAssetResult(raw);
   }
 
   /** Attaches to a Hermes session via `session.resume`, registers it for reconnect, and returns the parsed snapshot. */

@@ -41,6 +41,37 @@ type HermesPromptItem = Extract<NeedsYouItem, { kind: "hermes_prompt" }>;
 type GroupApprovalItem = Extract<NeedsYouItem, { kind: "group_approval" }>;
 type GroupEscalationItem = Extract<NeedsYouItem, { kind: "group_escalation" }>;
 
+interface StoredGroupPreview {
+  readonly preview: string | null;
+  readonly updatedAt?: string;
+}
+
+function pickNewerTimestamp(current: string, candidate: string | undefined): string;
+function pickNewerTimestamp(
+  current: string | undefined,
+  candidate: string | undefined,
+): string | undefined;
+function pickNewerTimestamp(
+  current: string | undefined,
+  candidate: string | undefined,
+): string | undefined {
+  if (!candidate) {
+    return current;
+  }
+  const candidateMs = Date.parse(candidate);
+  if (!Number.isFinite(candidateMs)) {
+    return current;
+  }
+  if (!current) {
+    return candidate;
+  }
+  const currentMs = Date.parse(current);
+  if (!Number.isFinite(currentMs)) {
+    return candidate;
+  }
+  return candidateMs > currentMs ? candidate : current;
+}
+
 function sessionPromptKey(profile: string, sessionId: string): string {
   return `${profile}\0${sessionId}`;
 }
@@ -150,6 +181,7 @@ export class RelayCoordinator {
   private readonly groupEscalations = new Map<string, GroupEscalationItem>();
   private readonly hydratedAttentionRooms = new Set<string>();
   private readonly dismissedEscalationSeq = new Map<string, number>();
+  private readonly groupPreviews = new Map<string, StoredGroupPreview>();
   private readonly syncedRequests = new Set<string>();
 
   private settings: PluginSettingsValues;
@@ -211,13 +243,18 @@ export class RelayCoordinator {
       bots: this.bots.map((bot) =>
         cloneBotEntry(bot, botWaitingCounts.get(bot.profile) ?? 0),
       ),
-      groups: this.groups.map((group) => ({
-        ...group,
-        members: [...group.members],
-        waitingCount: this.hydratedAttentionRooms.has(group.roomId)
-          ? (groupWaitingCounts.get(group.roomId) ?? 0)
-          : Math.max(group.waitingCount, groupWaitingCounts.get(group.roomId) ?? 0),
-      })),
+      groups: this.groups.map((group) => {
+        const storedPreview = this.groupPreviews.get(group.roomId);
+        return {
+          ...group,
+          members: [...group.members],
+          ...(storedPreview !== undefined ? { preview: storedPreview.preview } : {}),
+          updatedAt: pickNewerTimestamp(group.updatedAt, storedPreview?.updatedAt),
+          waitingCount: this.hydratedAttentionRooms.has(group.roomId)
+            ? (groupWaitingCounts.get(group.roomId) ?? 0)
+            : Math.max(group.waitingCount, groupWaitingCounts.get(group.roomId) ?? 0),
+        };
+      }),
       workers: [...this.workers.values()].map((stored) =>
         cloneWorkerLink(stored, workerPendingCounts.get(stored.base.agentId) ?? 0),
       ),
@@ -263,11 +300,36 @@ export class RelayCoordinator {
         this.dismissedEscalationSeq.delete(prevGroup.roomId);
       }
     }
+    for (const roomId of this.groupPreviews.keys()) {
+      if (!nextRoomIds.has(roomId)) {
+        this.groupPreviews.delete(roomId);
+      }
+    }
     this.groups = groups.map((group) => ({
       ...group,
       members: [...group.members],
     }));
     this.emit();
+  }
+
+  /** Persists a room's latest message preview and newer timestamp across `setGroups` refreshes. */
+  setGroupPreview(
+    roomId: string,
+    preview: string | null,
+    updatedAt?: string,
+  ): void {
+    const prev = this.groupPreviews.get(roomId);
+    const nextUpdatedAt = pickNewerTimestamp(prev?.updatedAt, updatedAt);
+    if (prev && prev.preview === preview && prev.updatedAt === nextUpdatedAt) {
+      return;
+    }
+    this.groupPreviews.set(roomId, {
+      preview,
+      ...(nextUpdatedAt !== undefined ? { updatedAt: nextUpdatedAt } : {}),
+    });
+    if (this.groups.some((group) => group.roomId === roomId)) {
+      this.emit();
+    }
   }
 
   setGroupAttention(

@@ -3048,4 +3048,372 @@ describe("index.server.ts createServerPlugin", () => {
 
     await cleanup();
   });
+
+  it("caches bot avatars per client (5m TTL, 60s error retry, hasAvatar: false skip) and clears on reconnect or client swap", async () => {
+    const paseo = createMockPaseoApi();
+    const serverHarness = createMockServerContext(paseo.api);
+    let nowMs = 1_000_000;
+    let listProfilesCalls = 0;
+    const avatarCallsByProfile = new Map<string, number>();
+    let failPrBot = true;
+    let potetoAvatarVersion = 1;
+    const createdClients: FakeHermesClientController[] = [];
+
+    const cleanup = createServerPlugin(serverHarness.server, {
+      refreshIntervalMs: 0,
+      now: () => nowMs,
+      avatarCacheTtlMs: 300_000,
+      avatarErrorRetryMs: 60_000,
+      createHermesClient: (config) => {
+        const clientIndex = createdClients.length;
+        const fake = createFakeHermesClient(config);
+        fake.setBots([
+          {
+            connectionId: config.connectionId,
+            profile: "poteto",
+            title: "Poteto",
+            served: true,
+            canonicalSessionId: "canon-poteto",
+            hasAvatar: true,
+            isRunning: false,
+            unreadCount: 0,
+            waitingCount: 0,
+            sessions: [],
+          },
+          {
+            connectionId: config.connectionId,
+            profile: "pr-bot",
+            title: "PR Bot",
+            served: false,
+            canonicalSessionId: null,
+            hasAvatar: true,
+            isRunning: false,
+            unreadCount: 0,
+            waitingCount: 0,
+            sessions: [],
+          },
+          {
+            connectionId: config.connectionId,
+            profile: "no-avatar",
+            title: "No Avatar",
+            served: true,
+            canonicalSessionId: "canon-no-avatar",
+            hasAvatar: false,
+            isRunning: false,
+            unreadCount: 0,
+            waitingCount: 0,
+            sessions: [],
+          },
+        ]);
+        const origListProfiles = fake.client.listProfiles.bind(fake.client);
+        fake.client.listProfiles = async () => {
+          listProfilesCalls += 1;
+          return origListProfiles();
+        };
+        fake.client.getProfileAsset = async (profile, asset) => {
+          expect(asset).toBe("avatar");
+          avatarCallsByProfile.set(profile, (avatarCallsByProfile.get(profile) ?? 0) + 1);
+          if (profile === "pr-bot" && failPrBot) {
+            throw new Error("transient avatar rpc failure");
+          }
+          if (profile === "poteto") {
+            return `data:image/png;base64,POTETO_C${clientIndex}_V${potetoAvatarVersion}`;
+          }
+          if (profile === "pr-bot") {
+            return `data:image/png;base64,PRBOT_C${clientIndex}`;
+          }
+          return null;
+        };
+        createdClients.push(fake);
+        return fake.client;
+      },
+    });
+
+    await vi.waitFor(async () => {
+      const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(snap.bots).toHaveLength(3);
+    });
+
+    let snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+    expect(snap.bots.find((b) => b.profile === "poteto")?.avatarDataUrl).toBe(
+      "data:image/png;base64,POTETO_C0_V1",
+    );
+    expect(snap.bots.find((b) => b.profile === "pr-bot")?.avatarDataUrl).toBeNull();
+    expect(snap.bots.find((b) => b.profile === "no-avatar")?.avatarDataUrl).toBeNull();
+    expect(avatarCallsByProfile.get("poteto")).toBe(1);
+    expect(avatarCallsByProfile.get("pr-bot")).toBe(1);
+    expect(avatarCallsByProfile.get("no-avatar")).toBeUndefined();
+
+    // Within 5m TTL and 60s error backoff: 0 extra getProfileAsset calls.
+    nowMs += 30_000;
+    const callsBeforeHit = listProfilesCalls;
+    createdClients[0]?.emitEvent({ kind: "sessions_changed", profiles: null });
+    await vi.waitFor(() => {
+      expect(listProfilesCalls).toBe(callsBeforeHit + 1);
+    });
+    expect(avatarCallsByProfile.get("poteto")).toBe(1);
+    expect(avatarCallsByProfile.get("pr-bot")).toBe(1);
+
+    // At 60s error retry threshold: pr-bot retries and recovers, poteto stays cached.
+    nowMs += 30_000;
+    failPrBot = false;
+    const callsBeforeRetry = listProfilesCalls;
+    createdClients[0]?.emitEvent({ kind: "sessions_changed", profiles: null });
+    await vi.waitFor(async () => {
+      expect(listProfilesCalls).toBe(callsBeforeRetry + 1);
+      const next = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(next.bots.find((b) => b.profile === "pr-bot")?.avatarDataUrl).toBe(
+        "data:image/png;base64,PRBOT_C0",
+      );
+    });
+    expect(avatarCallsByProfile.get("poteto")).toBe(1);
+    expect(avatarCallsByProfile.get("pr-bot")).toBe(2);
+
+    // At 5m TTL for poteto (1_000_000 + 300_000): poteto refreshes, pr-bot (fetched at +60s) stays cached.
+    nowMs += 240_000;
+    potetoAvatarVersion = 2;
+    const callsBeforeTtl = listProfilesCalls;
+    createdClients[0]?.emitEvent({ kind: "sessions_changed", profiles: null });
+    await vi.waitFor(async () => {
+      expect(listProfilesCalls).toBe(callsBeforeTtl + 1);
+      const next = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(next.bots.find((b) => b.profile === "poteto")?.avatarDataUrl).toBe(
+        "data:image/png;base64,POTETO_C0_V2",
+      );
+    });
+    expect(avatarCallsByProfile.get("poteto")).toBe(2);
+    expect(avatarCallsByProfile.get("pr-bot")).toBe(2);
+
+    // Reconnect clears cache even without advancing nowMs.
+    potetoAvatarVersion = 3;
+    await serverHarness.invokeRpc(RPC_RECONNECT_HERMES, {});
+    snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+    expect(snap.bots.find((b) => b.profile === "poteto")?.avatarDataUrl).toBe(
+      "data:image/png;base64,POTETO_C0_V3",
+    );
+    expect(avatarCallsByProfile.get("poteto")).toBe(3);
+
+    // Status drop -> connected (auto-reconnect) clears cache even without advancing nowMs.
+    potetoAvatarVersion = 4;
+    createdClients[0]?.emitStatus({
+      kind: "error",
+      message: "ws drop",
+      retryAt: null,
+    });
+    createdClients[0]?.emitStatus({
+      kind: "connected",
+      connectedAt: "2026-12-13T09:00:00.000Z",
+    });
+    await vi.waitFor(async () => {
+      const next = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(next.bots.find((b) => b.profile === "poteto")?.avatarDataUrl).toBe(
+        "data:image/png;base64,POTETO_C0_V4",
+      );
+    });
+    expect(avatarCallsByProfile.get("poteto")).toBe(4);
+
+    // Client swap (settings change) clears cache even without advancing nowMs.
+    potetoAvatarVersion = 5;
+    await serverHarness.updateSettings({
+      ...DEFAULT_SETTINGS,
+      transportMode: "local",
+      sshHost: "localhost",
+    });
+    await vi.waitFor(async () => {
+      const next = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(next.bots.find((b) => b.profile === "poteto")?.avatarDataUrl).toBe(
+        "data:image/png;base64,POTETO_C1_V5",
+      );
+    });
+    expect(avatarCallsByProfile.get("poteto")).toBe(5);
+    expect(avatarCallsByProfile.get("no-avatar")).toBeUndefined();
+
+    await cleanup();
+  });
+
+  it("preserves canonical Bot Chat summary with preview and lastActiveAt when listSessions returns 30 non-cron oneshot sessions", async () => {
+    const paseo = createMockPaseoApi();
+    const serverHarness = createMockServerContext(paseo.api);
+    const createdClients: FakeHermesClientController[] = [];
+
+    const oneshotSessions = Array.from({ length: 30 }, (_, index) => ({
+      connectionId: "zotDebian",
+      profile: "poteto",
+      sessionId: `oneshot-${index + 1}`,
+      title: "",
+      isCanonicalBotChat: false,
+      updatedAt: `2026-12-13T08:${String(index).padStart(2, "0")}:00.000Z`,
+      isRunning: false,
+      unreadCount: 0,
+      preview: `Oneshot ${index + 1}`,
+      messageCount: 2,
+    }));
+
+    const cleanup = createServerPlugin(serverHarness.server, {
+      refreshIntervalMs: 0,
+      createHermesClient: (config) => {
+        const fake = createFakeHermesClient(config);
+        fake.setBots([
+          {
+            connectionId: config.connectionId,
+            profile: "poteto",
+            title: "Poteto",
+            served: true,
+            canonicalSessionId: "canon-poteto",
+            isRunning: false,
+            unreadCount: 1,
+            waitingCount: 0,
+            preview: "Latest reply in Bot Chat",
+            lastActiveAt: "2026-12-13T09:15:00.000Z",
+            sessions: [],
+          },
+        ]);
+        fake.client.listSessions = async () => oneshotSessions;
+        createdClients.push(fake);
+        return fake.client;
+      },
+    });
+
+    await vi.waitFor(async () => {
+      const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(snap.bots[0]?.sessions).toHaveLength(31);
+    });
+
+    const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+    const poteto = snap.bots[0];
+    expect(poteto?.canonicalSessionId).toBe("canon-poteto");
+    expect(poteto?.sessions[0]).toMatchObject({
+      connectionId: "zotDebian",
+      profile: "poteto",
+      sessionId: "canon-poteto",
+      title: "Bot Chat",
+      isCanonicalBotChat: true,
+      preview: "Latest reply in Bot Chat",
+      updatedAt: "2026-12-13T09:15:00.000Z",
+      unreadCount: 1,
+    });
+
+    // When listSessions already includes canon-poteto, refreshBots does not duplicate it.
+    createdClients[0]!.client.listSessions = async () => [
+      {
+        connectionId: "zotDebian",
+        profile: "poteto",
+        sessionId: "canon-poteto",
+        title: "Bot Chat",
+        isCanonicalBotChat: true,
+        updatedAt: "2026-12-13T09:20:00.000Z",
+        isRunning: false,
+        unreadCount: 0,
+        preview: "Fresh canonical preview",
+      },
+      oneshotSessions[0]!,
+    ];
+    createdClients[0]?.emitEvent({ kind: "sessions_changed", profiles: ["poteto"] });
+    await vi.waitFor(async () => {
+      const next = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(next.bots[0]?.sessions).toHaveLength(2);
+      expect(next.bots[0]?.sessions[0]?.preview).toBe("Fresh canonical preview");
+    });
+
+    await cleanup();
+  });
+
+  it("populates group.preview and newer updatedAt from latest kind=message entry in groups.log on refreshGroups and refreshSingleRoom", async () => {
+    const paseo = createMockPaseoApi();
+    const serverHarness = createMockServerContext(paseo.api);
+    const createdClients: FakeHermesClientController[] = [];
+    const longBody = `Line one\nLine   two ${"x".repeat(130)}`;
+
+    const cleanup = createServerPlugin(serverHarness.server, {
+      refreshIntervalMs: 0,
+      createHermesClient: (config) => {
+        const fake = createFakeHermesClient(config);
+        fake.setGroupLog("rm1", {
+          entries: [
+            {
+              id: "e-1",
+              roomId: "rm1",
+              seq: 1,
+              kind: "message",
+              sender: "poteto",
+              senderRole: "bot",
+              text: "Earlier note",
+              mentions: [],
+              isUserEscalation: false,
+              createdAt: "2026-12-13T08:01:00.000Z",
+            },
+            {
+              id: "e-2",
+              roomId: "rm1",
+              seq: 2,
+              kind: "message",
+              sender: "pr-bot",
+              senderRole: "bot",
+              text: longBody,
+              mentions: [],
+              isUserEscalation: false,
+              createdAt: "2026-12-13T08:05:00.000Z",
+            },
+            {
+              id: "e-3",
+              roomId: "rm1",
+              seq: 3,
+              kind: "status",
+              sender: "system",
+              text: "Discussion paused",
+              createdAt: "2026-12-13T08:06:00.000Z",
+            },
+          ],
+          approvals: [],
+          escalation: null,
+        });
+        createdClients.push(fake);
+        return fake.client;
+      },
+    });
+
+    await vi.waitFor(async () => {
+      const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(snap.groups[0]?.preview).toBeDefined();
+    });
+
+    const initialSnap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+    const initialGroup = initialSnap.groups[0];
+    expect(initialGroup?.preview).toMatch(/^@pr-bot: Line one Line two x+…$/);
+    expect(initialGroup?.preview?.length).toBe(120);
+    expect(initialGroup?.updatedAt).toBe("2026-12-13T08:05:00.000Z");
+
+    createdClients[0]?.setGroupLog("rm1", {
+      entries: [
+        {
+          id: "e-4",
+          roomId: "rm1",
+          seq: 4,
+          kind: "message",
+          sender: "user",
+          senderRole: "user",
+          text: "Ship\n  it now",
+          mentions: [],
+          isUserEscalation: false,
+          createdAt: "2026-12-13T08:07:00.000Z",
+        },
+      ],
+      approvals: [],
+      escalation: null,
+    });
+
+    await serverHarness.invokeRpc(RPC_SEND_GROUP_MESSAGE, {
+      roomId: "rm1",
+      text: "Ship\n  it now",
+      eventId: "ev-user-preview",
+    });
+
+    await vi.waitFor(async () => {
+      const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+      expect(snap.groups[0]?.preview).toBe("You: Ship it now");
+      expect(snap.groups[0]?.updatedAt).toBe("2026-12-13T08:07:00.000Z");
+    });
+
+    await cleanup();
+  });
 });

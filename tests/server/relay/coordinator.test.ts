@@ -1017,4 +1017,61 @@ describe("RelayCoordinator", () => {
     expect(coordinator.getSnapshot().needsYou).toEqual([]);
     expect(coordinator.getSnapshot().workers).toHaveLength(1);
   });
+
+  it("persists group previews across setGroups refreshes, updates updatedAt only when newer, and prunes removed rooms", () => {
+    const coordinator = new RelayCoordinator({
+      syncNotifier: { notifyBotCanonicalChat: vi.fn(async () => undefined) },
+    });
+
+    coordinator.setGroups([
+      makeGroup({ roomId: "rm1", updatedAt: "2026-12-13T08:00:00.000Z" }),
+      makeGroup({ roomId: "rm2", name: "ops", updatedAt: "2026-12-13T08:10:00.000Z" }),
+    ]);
+
+    coordinator.setGroupPreview("rm1", "@pr-bot: Ready for @user", "2026-12-13T08:05:00.000Z");
+    coordinator.setGroupPreview("rm2", "You: Check logs", "2026-12-13T08:04:00.000Z");
+
+    let snapshot = coordinator.getSnapshot();
+    expect(snapshot.groups[0]).toMatchObject({
+      roomId: "rm1",
+      preview: "@pr-bot: Ready for @user",
+      updatedAt: "2026-12-13T08:05:00.000Z",
+    });
+    expect(snapshot.groups[1]).toMatchObject({
+      roomId: "rm2",
+      preview: "You: Check logs",
+      updatedAt: "2026-12-13T08:10:00.000Z",
+    });
+
+    // Older preview timestamp must update preview text without regressing updatedAt.
+    coordinator.setGroupPreview("rm1", "@poteto: Earlier thread", "2026-12-13T08:01:00.000Z");
+    expect(coordinator.getSnapshot().groups[0]).toMatchObject({
+      preview: "@poteto: Earlier thread",
+      updatedAt: "2026-12-13T08:05:00.000Z",
+    });
+
+    // Roster refresh via setGroups must preserve stored preview and newer updatedAt.
+    coordinator.setGroups([
+      makeGroup({ roomId: "rm1", updatedAt: "2026-12-13T08:02:00.000Z" }),
+      makeGroup({ roomId: "rm2", name: "ops", updatedAt: "2026-12-13T08:10:00.000Z" }),
+    ]);
+    expect(coordinator.getSnapshot().groups[0]).toMatchObject({
+      roomId: "rm1",
+      preview: "@poteto: Earlier thread",
+      updatedAt: "2026-12-13T08:05:00.000Z",
+    });
+
+    // Removing rm1 prunes its stored preview and updatedAt if rm1 later reappears.
+    coordinator.setGroups([
+      makeGroup({ roomId: "rm2", name: "ops", updatedAt: "2026-12-13T08:10:00.000Z" }),
+    ]);
+    coordinator.setGroups([
+      makeGroup({ roomId: "rm1", updatedAt: "2026-12-13T08:00:00.000Z" }),
+      makeGroup({ roomId: "rm2", name: "ops", updatedAt: "2026-12-13T08:10:00.000Z" }),
+    ]);
+    snapshot = coordinator.getSnapshot();
+    expect(snapshot.groups[0].preview).toBeUndefined();
+    expect(snapshot.groups[0].updatedAt).toBe("2026-12-13T08:00:00.000Z");
+    expect(snapshot.groups[1].preview).toBe("You: Check logs");
+  });
 });
