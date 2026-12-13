@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import net from "node:net";
 import { describe, expect, it, afterEach } from "vitest";
 import WebSocket, { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { z } from "zod";
@@ -1464,5 +1465,96 @@ describe("HermesGatewayClient", () => {
       ["cl-leg", 6],
       ["cl-open", 7],
     ]);
+  });
+
+  it("aborts and times out a real ws.WebSocket in CONNECTING without emitting an unhandled error event", async () => {
+    const sockets = new Set<net.Socket>();
+    let onTcpAccept: (() => void) | null = null;
+    const silentTcpServer = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      onTcpAccept?.();
+      onTcpAccept = null;
+    });
+    await new Promise<void>((resolve, reject) => {
+      silentTcpServer.once("error", reject);
+      silentTcpServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    cleanups.push(async () => {
+      for (const s of sockets) {
+        s.destroy();
+      }
+      await new Promise<void>((resolve) => silentTcpServer.close(() => resolve()));
+    });
+
+    const address = silentTcpServer.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected numeric loopback TCP address");
+    }
+
+    const broker = new FakeBroker({ host: "127.0.0.1", port: 8642 });
+    const tunnels: FakeTunnel[] = [];
+
+    const firstAccepted = new Promise<void>((resolve) => {
+      onTcpAccept = resolve;
+    });
+    const abortClient = new HermesGatewayClient(
+      { connectionId: "zotDebian", mode: "ssh", sshHost: "zotDebian" },
+      {
+        createBroker: () => broker,
+        createTunnel: (_cfg, onExit) => {
+          const t = new FakeTunnel(address.port, onExit);
+          tunnels.push(t);
+          return t;
+        },
+        baseReconnectDelayMs: 5_000,
+        maxReconnectDelayMs: 5_000,
+        connectTimeoutMs: 5_000,
+      },
+    );
+    cleanups.push(() => abortClient.disconnect());
+
+    const tunnelAbortConnect = abortClient.connect();
+    await firstAccepted;
+    tunnels[0]?.triggerUnexpectedExit(
+      new SshTunnelError("tunnel_exited", "SSH exited while real ws CONNECTING"),
+    );
+    await expect(tunnelAbortConnect).rejects.toBeInstanceOf(HermesGatewayError);
+    await abortClient.disconnect();
+
+    const secondAccepted = new Promise<void>((resolve) => {
+      onTcpAccept = resolve;
+    });
+    const disconnectClient = new HermesGatewayClient(
+      { connectionId: "local", mode: "local", sshHost: "" },
+      {
+        createBroker: () => new FakeBroker({ host: "127.0.0.1", port: address.port }),
+        baseReconnectDelayMs: 5_000,
+        maxReconnectDelayMs: 5_000,
+        connectTimeoutMs: 5_000,
+      },
+    );
+    cleanups.push(() => disconnectClient.disconnect());
+
+    const disconnectConnect = disconnectClient.connect();
+    await secondAccepted;
+    await disconnectClient.disconnect();
+    await expect(disconnectConnect).rejects.toBeInstanceOf(HermesGatewayError);
+
+    const timeoutClient = new HermesGatewayClient(
+      { connectionId: "local", mode: "local", sshHost: "" },
+      {
+        createBroker: () => new FakeBroker({ host: "127.0.0.1", port: address.port }),
+        baseReconnectDelayMs: 5_000,
+        maxReconnectDelayMs: 5_000,
+        connectTimeoutMs: 30,
+      },
+    );
+    cleanups.push(() => timeoutClient.disconnect());
+
+    await expect(timeoutClient.connect()).rejects.toBeInstanceOf(HermesGatewayError);
+    await timeoutClient.disconnect();
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
   });
 });

@@ -61,6 +61,7 @@ export interface PortTunnelLike {
 
 export interface WebSocketLike {
   readonly OPEN: number;
+  readonly CLOSED: number;
   readonly readyState: number;
   send(data: string, cb?: (err?: Error) => void): void;
   close(code?: number, data?: string | Buffer): void;
@@ -1719,6 +1720,15 @@ export class HermesGatewayClient {
 
   private terminateSocket(socket: WebSocketLike): void {
     try {
+      if (socket.readyState === socket.CLOSED) {
+        return;
+      }
+      // ws emits 'error' on process.nextTick when aborting a CONNECTING handshake.
+      const swallowLateError = () => undefined;
+      socket.on("error", swallowLateError);
+      socket.once("close", () => {
+        socket.off("error", swallowLateError);
+      });
       if (socket.readyState === socket.OPEN) {
         socket.close(1000, "client disconnect");
       } else {
