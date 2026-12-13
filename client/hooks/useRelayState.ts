@@ -3,7 +3,15 @@ import {
   useRpc,
   useSubscription,
 } from "@getpaseo/plugin/client";
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   RPC_GET_SNAPSHOT,
   RPC_GROUP_CONTROL,
@@ -32,6 +40,12 @@ import {
   reduceBotSessionStream,
   reduceGroupRoomStream,
 } from "../models/relay-view-models.js";
+import {
+  createIdleRelayContract,
+  createRelaySnapshotRegistry,
+  normalizeRelayHostKey,
+  type RelayStateSubscriptionContract,
+} from "../models/relay-snapshot-store.js";
 
 export type RelaySubscriptionStatus = PluginSubscriptionState["status"] | "idle";
 
@@ -139,60 +153,99 @@ function groupRoomReducer(
   }
 }
 
-/** Subscribes to the live `relay.state` snapshot and provides an on-demand `relay.get_snapshot` refresh helper. */
-export function useRelaySnapshot(): RelaySnapshotState {
-  const [snapshot, setSnapshot] = useState<RelaySnapshot | null>(null);
-  const [rpcError, setRpcError] = useState<string | null>(null);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const mountedRef = useRef(true);
-  const emptyInput = useMemo(() => ({}), []);
+const relaySnapshotRegistry = createRelaySnapshotRegistry();
+const IDLE_RELAY_CONTRACT = createIdleRelayContract();
+const EMPTY_RELAY_INPUT: Record<string, never> = {};
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+let nextRelayConsumerSeq = 0;
 
-  const handleSnapshot = useCallback((next: RelaySnapshot) => {
-    setSnapshot(next);
-    setRpcError(null);
-  }, []);
+function nextRelayConsumerId(): string {
+  nextRelayConsumerSeq += 1;
+  return `relay-consumer-${nextRelayConsumerSeq}`;
+}
 
-  const subState = useSubscription(SUB_RELAY_STATE, emptyInput, handleSnapshot);
+/** Subscribes to the coalesced `relay.state` snapshot per host and exposes `relay.get_snapshot` refresh. */
+export function useRelaySnapshot(hostId?: string): RelaySnapshotState {
+  const hostKey = normalizeRelayHostKey(hostId);
+  const [consumerId] = useState(nextRelayConsumerId);
+  const wasLeaderRef = useRef(false);
+
+  const subscribeToStore = useCallback(
+    (onStoreChange: () => void) =>
+      relaySnapshotRegistry.acquire(hostKey, consumerId, onStoreChange),
+    [hostKey, consumerId],
+  );
+  const readStoreState = useCallback(
+    () => relaySnapshotRegistry.getState(hostKey),
+    [hostKey],
+  );
+
+  const storeState = useSyncExternalStore(
+    subscribeToStore,
+    readStoreState,
+    readStoreState,
+  );
+  const isLeader = storeState.leaderId === consumerId;
+
+  const activeContract: RelayStateSubscriptionContract = isLeader
+    ? SUB_RELAY_STATE
+    : IDLE_RELAY_CONTRACT;
+
+  const handleSnapshot = useCallback(
+    (next: RelaySnapshot) => {
+      relaySnapshotRegistry.receiveSnapshot(hostKey, consumerId, next);
+    },
+    [hostKey, consumerId],
+  );
+
+  const subState = useSubscription(
+    activeContract,
+    EMPTY_RELAY_INPUT,
+    handleSnapshot,
+  );
   const invokeGetSnapshot = useRpc(RPC_GET_SNAPSHOT);
 
-  const refresh = useCallback(async (): Promise<RelaySnapshot | null> => {
-    setIsRefreshing(true);
-    try {
-      const next = await invokeGetSnapshot({});
-      if (!mountedRef.current) {
-        return null;
-      }
-      setSnapshot(next);
-      setRpcError(null);
-      return next;
-    } catch (error) {
-      if (mountedRef.current) {
-        setRpcError(toErrorMessage(error));
-      }
-      return null;
-    } finally {
-      if (mountedRef.current) {
-        setIsRefreshing(false);
-      }
-    }
-  }, [invokeGetSnapshot]);
+  useEffect(() => {
+    wasLeaderRef.current = false;
+  }, [hostKey]);
 
-  const error =
-    rpcError ?? (subState.status === "error" ? subState.error.message : null);
+  useEffect(() => {
+    if (!isLeader) {
+      wasLeaderRef.current = false;
+      return;
+    }
+    if (!wasLeaderRef.current) {
+      wasLeaderRef.current = true;
+      if (relaySnapshotRegistry.getState(hostKey).status !== "live") {
+        relaySnapshotRegistry.setSubscriptionState(
+          hostKey,
+          consumerId,
+          "connecting",
+          null,
+        );
+      }
+      return;
+    }
+    relaySnapshotRegistry.setSubscriptionState(
+      hostKey,
+      consumerId,
+      subState.status,
+      subState.status === "error" ? subState.error.message : null,
+    );
+  }, [isLeader, hostKey, consumerId, subState]);
+
+  const refresh = useCallback(
+    (): Promise<RelaySnapshot | null> =>
+      relaySnapshotRegistry.refresh(hostKey, () => invokeGetSnapshot({})),
+    [hostKey, invokeGetSnapshot],
+  );
 
   return {
-    snapshot,
-    status: subState.status,
-    error,
-    isLoading: snapshot === null && subState.status === "connecting",
-    isRefreshing,
+    snapshot: storeState.snapshot,
+    status: storeState.status,
+    error: storeState.error,
+    isLoading: storeState.snapshot === null && storeState.status === "connecting",
+    isRefreshing: storeState.isRefreshing,
     refresh,
   };
 }
@@ -398,8 +451,11 @@ export function useGroupRoomStream(roomId: string): GroupRoomStreamHookState {
 }
 
 export {
+  createIdleRelayContract,
   createInitialBotSessionState,
   createInitialGroupRoomState,
+  createRelaySnapshotRegistry,
+  normalizeRelayHostKey,
   reduceBotSessionStream,
   reduceGroupRoomStream,
 };

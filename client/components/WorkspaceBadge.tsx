@@ -8,9 +8,10 @@ import {
 
 /** Workspace sidebar badge showing the owning Hermes bot and attention warning state. */
 export function HermesWorkspaceBadge({
+  host,
   workspaceId,
 }: PluginWorkspaceRowBadgeItemProps) {
-  const { snapshot } = useRelaySnapshot();
+  const { snapshot } = useRelaySnapshot(host.id);
   if (!snapshot) {
     return null;
   }

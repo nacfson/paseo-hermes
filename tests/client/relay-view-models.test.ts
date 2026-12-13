@@ -1,4 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { subscribePluginRpc } from "@getpaseo/plugin/client/host";
+import { describe, expect, it, vi } from "vitest";
+import { SUB_RELAY_STATE } from "../../shared/contracts.js";
+import {
+  createIdleRelayContract,
+  createRelaySnapshotRegistry,
+} from "../../client/models/relay-snapshot-store.js";
 import {
   buildQuestionAnswerPayload,
   buildSidebarModel,
@@ -563,5 +569,235 @@ describe("question draft helpers", () => {
       { selectedOptions: ["prod"] },
       { selectedOptions: ["e2e"], customText: "smoke only" },
     ]);
+  });
+});
+
+describe("relay snapshot subscription coalescing", () => {
+  function mountSimulatedHookConsumers(
+    registry: ReturnType<typeof createRelaySnapshotRegistry>,
+    subscribeTransport: Parameters<typeof subscribePluginRpc>[1],
+  ) {
+    const emptyInput: Record<string, never> = {};
+    const idleContract = createIdleRelayContract();
+
+    return function mountConsumer(hostId: string | undefined, consumerId: string) {
+      let currentHandle: (() => void) | null = null;
+      let currentLeader: boolean | null = null;
+
+      const syncSubscription = () => {
+        const state = registry.getState(hostId);
+        const nextLeader = state.leaderId === consumerId;
+        if (nextLeader === currentLeader) {
+          return;
+        }
+        if (currentHandle) {
+          currentHandle();
+          currentHandle = null;
+        }
+        currentLeader = nextLeader;
+        if (nextLeader) {
+          currentHandle = subscribePluginRpc(
+            SUB_RELAY_STATE,
+            subscribeTransport,
+            emptyInput,
+            (snapshot) => {
+              registry.receiveSnapshot(hostId, consumerId, snapshot);
+            },
+            {
+              onClosed: ({ error }) => {
+                registry.setSubscriptionState(
+                  hostId,
+                  consumerId,
+                  error ? "error" : "closed",
+                  error ? error.message : null,
+                );
+              },
+            },
+          );
+          if (registry.getState(hostId).status !== "live") {
+            registry.setSubscriptionState(hostId, consumerId, "connecting", null);
+          }
+          return;
+        }
+        try {
+          currentHandle = subscribePluginRpc(
+            idleContract,
+            subscribeTransport,
+            emptyInput,
+            () => undefined,
+          );
+        } catch {
+          currentHandle = null;
+        }
+      };
+
+      const listener = vi.fn(() => {
+        syncSubscription();
+      });
+
+      const releaseStore = registry.acquire(hostId, consumerId, listener);
+      syncSubscription();
+
+      return {
+        listener,
+        getState: () => registry.getState(hostId),
+        unmount: () => {
+          if (currentHandle) {
+            currentHandle();
+            currentHandle = null;
+          }
+          releaseStore();
+        },
+      };
+    };
+  }
+
+  it("shares 1 active SUB_RELAY_STATE subscription across N concurrent consumers on a host and releases only on final unmount", () => {
+    const registry = createRelaySnapshotRegistry();
+    let activeHandles = 0;
+    let totalSubscribes = 0;
+    let totalUnsubscribes = 0;
+    const observers: Array<{
+      event: (payload: unknown) => void;
+      closed: (err?: Error) => void;
+    }> = [];
+
+    const subscribeTransport: Parameters<typeof subscribePluginRpc>[1] = (
+      _method,
+      _input,
+      observer,
+    ) => {
+      totalSubscribes += 1;
+      activeHandles += 1;
+      observers.push(observer);
+      let released = false;
+      const release = Object.assign(
+        () => {
+          if (released) {
+            return;
+          }
+          released = true;
+          activeHandles -= 1;
+          totalUnsubscribes += 1;
+        },
+        {
+          ready: Promise.resolve(),
+          release: async () => undefined,
+        },
+      );
+      return release;
+    };
+
+    const mount = mountSimulatedHookConsumers(registry, subscribeTransport);
+
+    const sidebar = mount("debian-0", "sidebar-1");
+    const badges = Array.from({ length: 5 }, (_, index) =>
+      mount("debian-0", `badge-${index}`),
+    );
+
+    expect(registry.getSubscriberCount("debian-0")).toBe(6);
+    expect(totalSubscribes).toBe(1);
+    expect(activeHandles).toBe(1);
+
+    const snapshotA = makeSnapshot({
+      bots: [makeBot({ profile: "poteto", waitingCount: 2 })],
+      needsYou: [permissionItem],
+    });
+    observers[0]?.event(snapshotA);
+
+    expect(sidebar.getState().snapshot).toEqual(snapshotA);
+    expect(sidebar.getState().status).toBe("live");
+    for (const badge of badges) {
+      expect(badge.getState().snapshot).toEqual(snapshotA);
+      expect(badge.listener).toHaveBeenCalled();
+    }
+
+    for (let i = 0; i < 4; i += 1) {
+      badges[i]?.unmount();
+    }
+    expect(registry.getSubscriberCount("debian-0")).toBe(2);
+    expect(activeHandles).toBe(1);
+    expect(totalUnsubscribes).toBe(0);
+
+    sidebar.unmount();
+    expect(registry.getSubscriberCount("debian-0")).toBe(1);
+    expect(totalSubscribes).toBe(2);
+    expect(totalUnsubscribes).toBe(1);
+    expect(activeHandles).toBe(1);
+    expect(badges[4]?.getState().leaderId).toBe("badge-4");
+    expect(badges[4]?.getState().snapshot).toEqual(snapshotA);
+
+    badges[4]?.unmount();
+    expect(registry.getSubscriberCount("debian-0")).toBe(0);
+    expect(activeHandles).toBe(0);
+    expect(totalUnsubscribes).toBe(2);
+    expect(registry.getState("debian-0").snapshot).toBeNull();
+  });
+
+  it("isolates subscriptions across separate hostIds and rejects non-leader writes", () => {
+    const registry = createRelaySnapshotRegistry();
+    const l1 = vi.fn();
+    const l2 = vi.fn();
+    const lOtherHost = vi.fn();
+
+    const release1 = registry.acquire("host-a", "c1", l1);
+    const release2 = registry.acquire("host-a", "c2", l2);
+    const releaseOther = registry.acquire("host-b", "c3", lOtherHost);
+
+    expect(registry.getState("host-a").leaderId).toBe("c1");
+    expect(registry.getState("host-b").leaderId).toBe("c3");
+    expect(registry.getSubscriberCount("host-a")).toBe(2);
+    expect(registry.getSubscriberCount("host-b")).toBe(1);
+
+    const snapA = makeSnapshot({ bots: [makeBot({ profile: "poteto" })] });
+    const snapB = makeSnapshot({ bots: [makeBot({ profile: "pr-bot" })] });
+
+    registry.receiveSnapshot("host-a", "c1", snapA);
+    registry.receiveSnapshot("host-b", "c3", snapB);
+
+    expect(registry.getState("host-a").snapshot?.bots[0]?.profile).toBe("poteto");
+    expect(registry.getState("host-b").snapshot?.bots[0]?.profile).toBe("pr-bot");
+
+    registry.receiveSnapshot("host-a", "c2", snapB);
+    expect(registry.getState("host-a").snapshot?.bots[0]?.profile).toBe("poteto");
+
+    release1();
+    expect(registry.getState("host-a").leaderId).toBe("c2");
+    expect(registry.getState("host-a").snapshot?.bots[0]?.profile).toBe("poteto");
+    expect(registry.getState("host-b").leaderId).toBe("c3");
+
+    release2();
+    expect(registry.getSubscriberCount("host-a")).toBe(0);
+    expect(registry.getState("host-b").snapshot?.bots[0]?.profile).toBe("pr-bot");
+    releaseOther();
+    expect(registry.getSubscriberCount("host-b")).toBe(0);
+  });
+
+  it("coalesces concurrent refresh calls per host", async () => {
+    const registry = createRelaySnapshotRegistry();
+    const release = registry.acquire("host-a", "c1", () => undefined);
+    const snap = makeSnapshot({ bots: [makeBot({ profile: "poteto" })] });
+    let resolveFetch: (value: RelaySnapshot) => void = () => undefined;
+    const fetchFn = vi.fn(
+      () =>
+        new Promise<RelaySnapshot>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+
+    const p1 = registry.refresh("host-a", fetchFn);
+    const p2 = registry.refresh("host-a", fetchFn);
+
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(registry.getState("host-a").isRefreshing).toBe(true);
+
+    resolveFetch(snap);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual(snap);
+    expect(r2).toEqual(snap);
+    expect(registry.getState("host-a").isRefreshing).toBe(false);
+    expect(registry.getState("host-a").snapshot).toEqual(snap);
+
+    release();
   });
 });

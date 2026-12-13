@@ -117,11 +117,12 @@ function renderBotTrailing(bot: SidebarBotItem, theme: PluginTheme) {
 
 /** Pinned sidebar header contribution rendering Needs You, Hermes groups, and served/unserved bots. */
 export function HermesSidebarRows({
+  host,
   theme,
   currentScreen,
   openScreen,
 }: PluginSidebarItemProps) {
-  const { snapshot, error } = useRelaySnapshot();
+  const { snapshot, error } = useRelaySnapshot(host.id);
 
   if (!snapshot) {
     return (
