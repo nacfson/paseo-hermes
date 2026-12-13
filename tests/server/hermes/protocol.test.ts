@@ -929,5 +929,104 @@ describe("Hermes protocol parsers", () => {
       expect(hasUserEscalationMention("Check @user.com and @user-bot and foo.bar@user.com")).toBe(false);
       expect(hasUserEscalationMention("Done—@user.")).toBe(true);
     });
+
+    it("parses session.snapshot and snapshot stream frames when session_id is only on the outer envelope", () => {
+      const rpcSnapshot = parseSessionStreamFrame(
+        {
+          jsonrpc: "2.0",
+          method: "event",
+          params: {
+            type: "session.snapshot",
+            session_id: "sess-env-1",
+            payload: {
+              revision: 4,
+              running: true,
+              messages: [{ role: "assistant", text: "Resumed from snapshot", timestamp: 1700000100 }],
+              prompts: [
+                { kind: "approval", prompt_id: "ap-snap-1", command: "npm test", choices: ["once", "deny"] },
+              ],
+            },
+          },
+        },
+        "zotDebian",
+        "poteto",
+      );
+      expect(SessionStreamEventSchema.parse(rpcSnapshot)).toEqual(rpcSnapshot);
+      expect(rpcSnapshot).toMatchObject({
+        kind: "snapshot",
+        profile: "poteto",
+        sessionId: "sess-env-1",
+        revision: 4,
+        isRunning: true,
+      });
+
+      const directSnapshot = parseSessionStreamFrame(
+        {
+          type: "snapshot",
+          session_id: "sess-env-2",
+          payload: {
+            revision: 2,
+            running: false,
+            messages: [],
+            prompts: [],
+          },
+        },
+        "zotDebian",
+        "poteto",
+      );
+      expect(SessionStreamEventSchema.parse(directSnapshot)).toEqual(directSnapshot);
+      expect(directSnapshot).toMatchObject({
+        kind: "snapshot",
+        profile: "poteto",
+        sessionId: "sess-env-2",
+        revision: 2,
+        isRunning: false,
+      });
+    });
+
+    it("settles group approvals by task_id when member_id differs from member profile", () => {
+      const raw = {
+        events: [
+          {
+            room_id: "rm-1",
+            seq: 1,
+            event_id: "ev-ap",
+            kind: "approval.request",
+            actor: { kind: "member", id: "m1", profile: "poteto" },
+            payload: {
+              request_id: "ap-m1",
+              member_id: "m1",
+              member_profile: "poteto",
+              task_id: "task-m1",
+              execution_generation: 1,
+              command: "git push",
+            },
+            created_at: 1700000100,
+          },
+          {
+            room_id: "rm-1",
+            seq: 2,
+            event_id: "ev-settle",
+            kind: "turn.settled",
+            actor: { kind: "gateway", id: "install:zot" },
+            payload: {
+              member_id: "m1",
+              task_id: "task-m1",
+              discussion_event_id: "ev-0",
+            },
+            created_at: 1700000120,
+          },
+        ],
+      };
+
+      const parsed = parseGroupLog(raw, "zotDebian", "rm-1", "eng-delivery");
+      expect(parsed.approvals).toEqual([]);
+      expect(parsed.entries[0]).toMatchObject({
+        kind: "approval_request",
+        approvalId: "ap-m1",
+        memberProfile: "poteto",
+        resolved: true,
+      });
+    });
   });
 });

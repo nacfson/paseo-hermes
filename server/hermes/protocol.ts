@@ -942,7 +942,11 @@ export function parseSessionStreamFrame(
   switch (eventType) {
     case "session.snapshot":
     case "snapshot": {
-      const snap = parseSessionResumeSnapshot(payload, connectionId, effectiveProfile);
+      const snapshotPayload =
+        nonEmpty(payload.session_id) || nonEmpty(payload.stored_session_id)
+          ? payload
+          : { ...payload, session_id: sessionId };
+      const snap = parseSessionResumeSnapshot(snapshotPayload, connectionId, effectiveProfile);
       return {
         kind: "snapshot",
         profile: effectiveProfile,
@@ -1470,6 +1474,27 @@ interface GroupSettlements {
   readonly latestStopSeq: number;
 }
 
+function collectMemberIdentifiers(
+  actor: ParsedRawGroupEvent["actor"],
+  payload: Record<string, unknown>,
+): string[] {
+  const actorMemberId =
+    actor?.kind === "gateway" || actor?.kind === "system" ? undefined : nonEmpty(actor?.id);
+  const candidates = [
+    nonEmpty(payload.member_profile),
+    nonEmpty(actor?.profile),
+    nonEmpty(payload.member_id),
+    actorMemberId,
+  ];
+  const keys: string[] = [];
+  for (const candidate of candidates) {
+    if (candidate && !keys.includes(candidate)) {
+      keys.push(candidate);
+    }
+  }
+  return keys;
+}
+
 function collectGroupSettlements(events: readonly ParsedRawGroupEvent[]): GroupSettlements {
   const settledIds = new Map<string, number>();
   const settledTasks = new Map<string, number>();
@@ -1498,10 +1523,15 @@ function collectGroupSettlements(events: readonly ParsedRawGroupEvent[]): GroupS
       event.kind === "turn.failed"
     ) {
       const taskId = nonEmpty(payload.task_id);
-      const memberId = nonEmpty(payload.member_id) ?? nonEmpty(event.actor?.id) ?? "";
       if (taskId) {
-        const key = `${memberId}:${taskId}`;
-        settledTasks.set(key, Math.max(settledTasks.get(key) ?? -1, event.seq));
+        const memberKeys = collectMemberIdentifiers(event.actor, payload);
+        if (memberKeys.length === 0) {
+          memberKeys.push("");
+        }
+        for (const memberKey of memberKeys) {
+          const key = `${memberKey}:${taskId}`;
+          settledTasks.set(key, Math.max(settledTasks.get(key) ?? -1, event.seq));
+        }
       }
       continue;
     }
@@ -1621,8 +1651,8 @@ function parseGroupApprovalEntry(
     entryId;
   const memberProfile =
     nonEmpty(payload.member_profile) ??
-    nonEmpty(payload.member_id) ??
     nonEmpty(actor?.profile) ??
+    nonEmpty(payload.member_id) ??
     nonEmpty(actor?.id) ??
     "bot";
   const taskId = nonEmpty(payload.task_id) ?? nonEmpty(payload.taskId) ?? `task:${event.seq}`;
@@ -1640,7 +1670,14 @@ function parseGroupApprovalEntry(
     formatApprovalSummary(payload.command, payload.description ?? payload.detail ?? payload.text);
 
   const settledAtSeq = settlements.settledIds.get(approvalId) ?? -1;
-  const taskSettledAtSeq = settlements.settledTasks.get(`${memberProfile}:${taskId}`) ?? -1;
+  const approvalMemberKeys = collectMemberIdentifiers(actor, payload);
+  if (approvalMemberKeys.length === 0) {
+    approvalMemberKeys.push(memberProfile);
+  }
+  const taskSettledAtSeq = approvalMemberKeys.reduce(
+    (maxSeq, key) => Math.max(maxSeq, settlements.settledTasks.get(`${key}:${taskId}`) ?? -1),
+    -1,
+  );
   const resolved =
     payload.resolved === true ||
     settledAtSeq > event.seq ||
