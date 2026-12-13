@@ -1,3 +1,4 @@
+import { defineSubscription } from "@getpaseo/plugin";
 import {
   type PluginSubscriptionState,
   useRpc,
@@ -23,6 +24,7 @@ import {
 } from "../../shared/contracts.js";
 import type {
   ChatMessage,
+  ConnectionStatus,
   GroupLogEntry,
   GroupRoomSummary,
   GroupStreamEvent,
@@ -37,6 +39,7 @@ import {
   type HermesPromptItem,
   createInitialBotSessionState,
   createInitialGroupRoomState,
+  getStreamAutoRetryKey,
   reduceBotSessionStream,
   reduceGroupRoomStream,
 } from "../models/relay-view-models.js";
@@ -69,6 +72,7 @@ export interface BotSessionStreamHookState {
   readonly hasLoaded: boolean;
   readonly status: RelaySubscriptionStatus;
   readonly error: string | null;
+  readonly retry: () => void;
   readonly sendMessage: (
     text: string,
     submissionId?: string,
@@ -84,6 +88,7 @@ export interface GroupRoomStreamHookState {
   readonly hasLoaded: boolean;
   readonly status: RelaySubscriptionStatus;
   readonly error: string | null;
+  readonly retry: () => void;
   readonly sendMessage: (
     text: string,
     eventId?: string,
@@ -101,6 +106,9 @@ type BotSessionAction =
       readonly sessionId: string | null;
     }
   | {
+      readonly type: "clear_error";
+    }
+  | {
       readonly type: "event";
       readonly event: SessionStreamEvent;
     };
@@ -111,13 +119,12 @@ type GroupRoomAction =
       readonly roomId: string;
     }
   | {
+      readonly type: "clear_error";
+    }
+  | {
       readonly type: "event";
       readonly event: GroupStreamEvent;
     };
-
-function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function botSessionReducer(
   state: BotSessionStreamState,
@@ -126,6 +133,8 @@ function botSessionReducer(
   switch (action.type) {
     case "reset":
       return createInitialBotSessionState(action.profile, action.sessionId);
+    case "clear_error":
+      return state.streamError === null ? state : { ...state, streamError: null };
     case "event":
       return reduceBotSessionStream(state, action.event);
     default: {
@@ -143,6 +152,8 @@ function groupRoomReducer(
   switch (action.type) {
     case "reset":
       return createInitialGroupRoomState(action.roomId);
+    case "clear_error":
+      return state.streamError === null ? state : { ...state, streamError: null };
     case "event":
       return reduceGroupRoomStream(state, action.event);
     default: {
@@ -250,15 +261,19 @@ export function useRelaySnapshot(hostId?: string): RelaySnapshotState {
   };
 }
 
-/** Subscribes to live chat stream events for `(profile, sessionId)` and exposes `sendMessage`. */
+/** Subscribes to live chat stream events for `(profile, sessionId)` and exposes `sendMessage` and `retry`. */
 export function useBotSessionStream(
   profile: string,
   sessionId: string | null,
+  connectionStatus?: ConnectionStatus,
 ): BotSessionStreamHookState {
   const trimmedProfile = profile.trim();
   const trimmedSessionId = sessionId ? sessionId.trim() : "";
   const enabled = trimmedProfile.length > 0 && trimmedSessionId.length > 0;
   const requestedSessionId = enabled ? trimmedSessionId : null;
+  const targetKey = `${trimmedProfile}\0${requestedSessionId ?? ""}`;
+  const [retryNonce, setRetryNonce] = useState(0);
+  const lastAutoRetryKeyRef = useRef<string | null>(null);
 
   const [state, dispatch] = useReducer(
     botSessionReducer,
@@ -267,6 +282,7 @@ export function useBotSessionStream(
   );
 
   useEffect(() => {
+    lastAutoRetryKeyRef.current = null;
     dispatch({
       type: "reset",
       profile: trimmedProfile,
@@ -279,6 +295,18 @@ export function useBotSessionStream(
     state.requestedSessionId === requestedSessionId
       ? state
       : createInitialBotSessionState(trimmedProfile, requestedSessionId);
+
+  const subscriptionContract = useMemo(
+    () =>
+      retryNonce === 0
+        ? SUB_BOT_SESSION
+        : defineSubscription({
+            name: SUB_BOT_SESSION.name,
+            input: SUB_BOT_SESSION.input,
+            event: SUB_BOT_SESSION.event,
+          }),
+    [retryNonce],
+  );
 
   // Passing empty strings stops locally at Zod min(1) inside subscribePluginRpc without subscribing on the host.
   const subInput = useMemo(
@@ -299,8 +327,32 @@ export function useBotSessionStream(
     [enabled],
   );
 
-  const subState = useSubscription(SUB_BOT_SESSION, subInput, handleEvent);
+  const subState = useSubscription(subscriptionContract, subInput, handleEvent);
   const invokeSendMessage = useRpc(RPC_SEND_BOT_MESSAGE);
+
+  const retry = useCallback(() => {
+    if (!enabled) {
+      return;
+    }
+    dispatch({ type: "clear_error" });
+    setRetryNonce((current) => current + 1);
+  }, [enabled]);
+
+  const status: RelaySubscriptionStatus = enabled ? subState.status : "idle";
+
+  useEffect(() => {
+    const nextKey = getStreamAutoRetryKey({
+      enabled,
+      targetKey,
+      streamStatus: status,
+      connectionStatus,
+      lastAutoRetryKey: lastAutoRetryKeyRef.current,
+    });
+    if (nextKey !== null) {
+      lastAutoRetryKeyRef.current = nextKey;
+      retry();
+    }
+  }, [enabled, targetKey, status, connectionStatus, retry]);
 
   const activeSessionId = activeState.resolvedSessionId ?? requestedSessionId;
 
@@ -323,7 +375,6 @@ export function useBotSessionStream(
     [activeSessionId, enabled, invokeSendMessage, trimmedProfile],
   );
 
-  const status: RelaySubscriptionStatus = enabled ? subState.status : "idle";
   const error = enabled
     ? (activeState.streamError ??
       (subState.status === "error" ? subState.error.message : null))
@@ -340,14 +391,20 @@ export function useBotSessionStream(
     hasLoaded: activeState.hasLoaded,
     status,
     error,
+    retry,
     sendMessage,
   };
 }
 
-/** Subscribes to live group room logs, approvals, and `@user` escalations, with room controls. */
-export function useGroupRoomStream(roomId: string): GroupRoomStreamHookState {
+/** Subscribes to live group room logs, approvals, and `@user` escalations, with room controls and `retry`. */
+export function useGroupRoomStream(
+  roomId: string,
+  connectionStatus?: ConnectionStatus,
+): GroupRoomStreamHookState {
   const trimmedRoomId = roomId.trim();
   const enabled = trimmedRoomId.length > 0;
+  const [retryNonce, setRetryNonce] = useState(0);
+  const lastAutoRetryKeyRef = useRef<string | null>(null);
 
   const [state, dispatch] = useReducer(
     groupRoomReducer,
@@ -356,6 +413,7 @@ export function useGroupRoomStream(roomId: string): GroupRoomStreamHookState {
   );
 
   useEffect(() => {
+    lastAutoRetryKeyRef.current = null;
     dispatch({ type: "reset", roomId: trimmedRoomId });
   }, [trimmedRoomId]);
 
@@ -363,6 +421,18 @@ export function useGroupRoomStream(roomId: string): GroupRoomStreamHookState {
     state.roomId === trimmedRoomId
       ? state
       : createInitialGroupRoomState(trimmedRoomId);
+
+  const subscriptionContract = useMemo(
+    () =>
+      retryNonce === 0
+        ? SUB_GROUP_ROOM
+        : defineSubscription({
+            name: SUB_GROUP_ROOM.name,
+            input: SUB_GROUP_ROOM.input,
+            event: SUB_GROUP_ROOM.event,
+          }),
+    [retryNonce],
+  );
 
   const subInput = useMemo(
     () => (enabled ? { roomId: trimmedRoomId } : { roomId: "" }),
@@ -379,9 +449,33 @@ export function useGroupRoomStream(roomId: string): GroupRoomStreamHookState {
     [enabled],
   );
 
-  const subState = useSubscription(SUB_GROUP_ROOM, subInput, handleEvent);
+  const subState = useSubscription(subscriptionContract, subInput, handleEvent);
   const invokeSendGroupMessage = useRpc(RPC_SEND_GROUP_MESSAGE);
   const invokeGroupControl = useRpc(RPC_GROUP_CONTROL);
+
+  const retry = useCallback(() => {
+    if (!enabled) {
+      return;
+    }
+    dispatch({ type: "clear_error" });
+    setRetryNonce((current) => current + 1);
+  }, [enabled]);
+
+  const status: RelaySubscriptionStatus = enabled ? subState.status : "idle";
+
+  useEffect(() => {
+    const nextKey = getStreamAutoRetryKey({
+      enabled,
+      targetKey: trimmedRoomId,
+      streamStatus: status,
+      connectionStatus,
+      lastAutoRetryKey: lastAutoRetryKeyRef.current,
+    });
+    if (nextKey !== null) {
+      lastAutoRetryKeyRef.current = nextKey;
+      retry();
+    }
+  }, [enabled, trimmedRoomId, status, connectionStatus, retry]);
 
   const sendMessage = useCallback(
     async (text: string, eventId?: string) => {
@@ -429,7 +523,6 @@ export function useGroupRoomStream(roomId: string): GroupRoomStreamHookState {
     [enabled, invokeGroupControl, trimmedRoomId],
   );
 
-  const status: RelaySubscriptionStatus = enabled ? subState.status : "idle";
   const error = enabled
     ? (activeState.streamError ??
       (subState.status === "error" ? subState.error.message : null))
@@ -444,6 +537,7 @@ export function useGroupRoomStream(roomId: string): GroupRoomStreamHookState {
     hasLoaded: activeState.hasLoaded,
     status,
     error,
+    retry,
     sendMessage,
     stop,
     continueDiscussion,
@@ -455,6 +549,7 @@ export {
   createInitialBotSessionState,
   createInitialGroupRoomState,
   createRelaySnapshotRegistry,
+  getStreamAutoRetryKey,
   normalizeRelayHostKey,
   reduceBotSessionStream,
   reduceGroupRoomStream,

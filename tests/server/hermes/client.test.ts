@@ -5,9 +5,10 @@ import { describe, expect, it, afterEach } from "vitest";
 import WebSocket, { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { z } from "zod";
 import type { ConnectionStatus } from "../../../shared/types.js";
-import type {
-  GatewayEndpointInfo,
-  TicketMintResult,
+import {
+  HermesTicketError,
+  type GatewayEndpointInfo,
+  type TicketMintResult,
 } from "../../../server/hermes/tickets.js";
 import { SshTunnelError } from "../../../server/hermes/tunnel.js";
 import {
@@ -1556,5 +1557,177 @@ describe("HermesGatewayClient", () => {
     await timeoutClient.disconnect();
 
     await new Promise((resolve) => setTimeout(resolve, 40));
+  });
+
+  it("restarts only the dead ticket broker (single-flight) on process_exited during mintHttpTicket while preserving live tunnel and WS", async () => {
+    const gateway = await createMockGatewayHarness();
+    cleanups.push(() => gateway.close());
+
+    gateway.setHttpHandler((req, res) => {
+      if (req.url === "/api/sessions?profile=poteto" || req.url === "/api/sessions?profile=pr-bot") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ object: "list", data: [] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const brokers: FakeBroker[] = [];
+    const tunnels: FakeTunnel[] = [];
+    let failFirstBrokerHttp = false;
+    let firstBrokerHttpError: Error | null = null;
+
+    const client = new HermesGatewayClient(
+      { connectionId: "zotDebian", mode: "ssh", sshHost: "zotDebian" },
+      {
+        createBroker: () => {
+          const idx = brokers.length;
+          const broker = new FakeBroker({ host: "127.0.0.1", port: 8642 });
+          if (idx === 0) {
+            const origMintHttp = broker.mintHttp.bind(broker);
+            broker.mintHttp = async (profile?: string) => {
+              if (failFirstBrokerHttp && firstBrokerHttpError) {
+                throw firstBrokerHttpError;
+              }
+              return origMintHttp(profile);
+            };
+          }
+          brokers.push(broker);
+          return broker;
+        },
+        createTunnel: (_cfg, onExit) => {
+          const t = new FakeTunnel(gateway.port, onExit);
+          tunnels.push(t);
+          return t;
+        },
+      },
+    );
+    cleanups.push(() => client.disconnect());
+
+    await client.connect();
+    expect(brokers).toHaveLength(1);
+    expect(tunnels).toHaveLength(1);
+    expect(gateway.activeSockets.size).toBe(1);
+
+    // Non-dead broker errors (e.g. profile_not_served) must NOT restart the broker.
+    failFirstBrokerHttp = true;
+    firstBrokerHttpError = new HermesTicketError(
+      "profile_not_served",
+      "profile not served",
+    );
+    await expect(client.listSessions("poteto")).rejects.toMatchObject({
+      code: "profile_not_served",
+    });
+    expect(brokers).toHaveLength(1);
+    expect(brokers[0]?.closeCount).toBe(0);
+
+    // Dead broker error (process_exited) triggers single-flight broker-only restart for concurrent calls.
+    firstBrokerHttpError = new HermesTicketError(
+      "process_exited",
+      "Ticket broker exited with code 255",
+    );
+    const [sessionsA, sessionsB] = await Promise.all([
+      client.listSessions("poteto"),
+      client.listSessions("pr-bot"),
+    ]);
+    expect(sessionsA).toEqual([]);
+    expect(sessionsB).toEqual([]);
+    expect(brokers).toHaveLength(2);
+    expect(brokers[0]?.closeCount).toBe(1);
+    expect(brokers[1]?.startCalls).toHaveLength(1);
+    expect(tunnels).toHaveLength(1);
+    expect(tunnels[0]?.closeCount).toBe(0);
+    expect(gateway.activeSockets.size).toBe(1);
+    expect(client.getStatus().kind).toBe("connected");
+  });
+
+  it("rejects httpGetJson cleanly when the server drops the connection mid-body", async () => {
+    const gateway = await createMockGatewayHarness();
+    cleanups.push(() => gateway.close());
+
+    gateway.setHttpHandler((_req, res) => {
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "content-length": "100",
+      });
+      res.write('{"partial":');
+      res.socket?.destroy();
+    });
+
+    const broker = new FakeBroker({ host: "127.0.0.1", port: gateway.port });
+    const client = new HermesGatewayClient(
+      { connectionId: "local", mode: "local", sshHost: "" },
+      { createBroker: () => broker, requestTimeoutMs: 5_000 },
+    );
+    cleanups.push(() => client.disconnect());
+
+    await client.connect();
+    const startedAt = Date.now();
+    const caught = await client.listSessions("poteto").catch((err: unknown) => err);
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(caught).toBeInstanceOf(HermesGatewayError);
+    if (caught instanceof HermesGatewayError) {
+      expect(caught.code).toBe("http_error");
+    }
+  });
+
+  it("transitions state out of connected before awaiting closeTransport in reconnect() and accepts nullable execution_generation", async () => {
+    const gateway = await createMockGatewayHarness();
+    cleanups.push(() => gateway.close());
+
+    gateway.setRpcHandler((method) => {
+      if (method === "session.resume") {
+        return {
+          session_id: "s-null-gen",
+          execution_generation: null,
+          info: { execution_generation: null },
+          prompts: [
+            {
+              kind: "approval",
+              prompt_id: "ap-null",
+              execution_generation: null,
+              command: "ls",
+            },
+          ],
+          open_requests: [
+            {
+              id: 7,
+              method: "clarify",
+              execution_generation: null,
+              params: {
+                question: "Continue?",
+                execution_generation: null,
+              },
+            },
+          ],
+        };
+      }
+      return { status: "resolved" };
+    });
+
+    let statusDuringClose: ConnectionStatus["kind"] | null = null;
+    const broker = new FakeBroker({ host: "127.0.0.1", port: gateway.port });
+    let clientRef: HermesGatewayClient | null = null;
+    const origClose = broker.close.bind(broker);
+    broker.close = async () => {
+      statusDuringClose = clientRef?.getStatus().kind ?? null;
+      await origClose();
+    };
+
+    const client = new HermesGatewayClient(
+      { connectionId: "local", mode: "local", sshHost: "" },
+      { createBroker: () => broker },
+    );
+    clientRef = client;
+    cleanups.push(() => client.disconnect());
+
+    await client.connect();
+    const snap = await client.resumeSession("poteto", "s-null-gen");
+    expect(snap.pendingPrompts).toHaveLength(2);
+
+    await client.reconnect();
+    expect(statusDuringClose).toBe("disconnected");
+    expect(client.getStatus().kind).toBe("connected");
   });
 });

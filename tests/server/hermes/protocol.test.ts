@@ -1024,8 +1024,172 @@ describe("Hermes protocol parsers", () => {
       expect(parsed.entries[0]).toMatchObject({
         kind: "approval_request",
         approvalId: "ap-m1",
+        memberId: "m1",
         memberProfile: "poteto",
         resolved: true,
+      });
+    });
+
+    it("preserves distinct memberId on group approvals and entries while filtering gateway/system actor ids", () => {
+      const raw = {
+        events: [
+          {
+            room_id: "rm-1",
+            seq: 1,
+            event_id: "ev-ap-1",
+            kind: "approval.request",
+            actor: { kind: "member", id: "member-actor-1", profile: "poteto" },
+            payload: {
+              request_id: "ap-distinct",
+              member_id: "member-uuid-9",
+              member_profile: "poteto",
+              task_id: "task-9",
+              execution_generation: 2,
+              command: "npm publish",
+            },
+            created_at: 1700000100,
+          },
+          {
+            room_id: "rm-1",
+            seq: 2,
+            event_id: "ev-ap-2",
+            kind: "approval.request",
+            actor: { kind: "member", id: "member-actor-2", profile: "pr-bot" },
+            payload: {
+              request_id: "ap-actor-fallback",
+              member_profile: "pr-bot",
+              task_id: "task-10",
+              execution_generation: 1,
+              command: "git tag v1.0.0",
+            },
+            created_at: 1700000110,
+          },
+          {
+            room_id: "rm-1",
+            seq: 3,
+            event_id: "ev-ap-3",
+            kind: "approval.request",
+            actor: { kind: "gateway", id: "gateway" },
+            payload: {
+              request_id: "ap-gateway",
+              member_profile: "ops-bot",
+              task_id: "task-11",
+              execution_generation: 1,
+              command: "systemctl restart",
+            },
+            created_at: 1700000120,
+          },
+        ],
+        driver_status: {
+          pending_actions: [
+            {
+              kind: "approval",
+              member_id: "member-driver-7",
+              member_profile: "reviewer",
+              task_id: "task-12",
+              execution_generation: 3,
+              request_id: "ap-driver-distinct",
+              approval: {
+                request_id: "ap-driver-distinct",
+                command: "gh pr approve",
+              },
+            },
+          ],
+        },
+      };
+
+      const parsed = parseGroupLog(raw, "zotDebian", "rm-1", "eng-delivery");
+      expect(GroupLogEntrySchema.array().parse(parsed.entries)).toEqual(parsed.entries);
+      expect(NeedsYouItemSchema.array().parse(parsed.approvals)).toEqual(parsed.approvals);
+
+      expect(parsed.entries[0]).toMatchObject({
+        kind: "approval_request",
+        approvalId: "ap-distinct",
+        memberId: "member-uuid-9",
+        memberProfile: "poteto",
+      });
+      expect(parsed.entries[1]).toMatchObject({
+        kind: "approval_request",
+        approvalId: "ap-actor-fallback",
+        memberId: "member-actor-2",
+        memberProfile: "pr-bot",
+      });
+      expect(parsed.entries[2]).toMatchObject({
+        kind: "approval_request",
+        approvalId: "ap-gateway",
+        memberProfile: "ops-bot",
+      });
+      expect(parsed.entries[2]).not.toHaveProperty("memberId");
+
+      expect(parsed.approvals.map((a) => [a.approvalId, a.memberId, a.memberProfile])).toEqual([
+        ["ap-distinct", "member-uuid-9", "poteto"],
+        ["ap-actor-fallback", "member-actor-2", "pr-bot"],
+        ["ap-gateway", undefined, "ops-bot"],
+        ["ap-driver-distinct", "member-driver-7", "reviewer"],
+      ]);
+    });
+
+    it("handles numeric open_requests ids with null params, trailing mention punctuation, and whitespace assistant text with reasoning", () => {
+      const snapshot = parseSessionResumeSnapshot(
+        {
+          session_id: "sess-edge",
+          messages: [
+            {
+              role: "assistant",
+              text: "   \n\t  ",
+              reasoning: "Checking failing build logs first.",
+              timestamp: 1700000100,
+            },
+          ],
+          open_requests: [
+            {
+              id: 42,
+              method: "approval",
+              params: null,
+            },
+            {
+              id: 99,
+              method: "clarify",
+              params: { question: "Pick region?" },
+            },
+          ],
+        },
+        "zotDebian",
+        "poteto",
+      );
+
+      expect(snapshot.messages).toHaveLength(1);
+      expect(snapshot.messages[0]).toMatchObject({
+        kind: "assistant",
+        text: "Checking failing build logs first.",
+      });
+      expect(snapshot.pendingPrompts.map((p) => [p.promptId, p.promptKind])).toEqual([
+        ["42", "approval"],
+        ["99", "clarify"],
+      ]);
+
+      const log = parseGroupLog(
+        {
+          events: [
+            {
+              room_id: "rm-1",
+              seq: 1,
+              kind: "message.member",
+              actor: { kind: "member", id: "pr-bot", profile: "pr-bot" },
+              payload: {
+                text: "@poteto: please review, @user. Also ping @ops-bot_v2-- and @qa-1.",
+              },
+              created_at: 1700000200,
+            },
+          ],
+        },
+        "zotDebian",
+        "rm-1",
+        "eng-delivery",
+      );
+      expect(log.entries[0]).toMatchObject({
+        kind: "message",
+        mentions: ["poteto", "user", "ops-bot_v2", "qa-1"],
       });
     });
   });

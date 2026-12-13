@@ -31,7 +31,10 @@ import type { ZodType, input as ZodInput, output as ZodOutput } from "zod";
 import contribute, { createServerPlugin, type HermesClientLike } from "../../../index.server.js";
 import type { HermesClientConfig, HermesGatewayEvent } from "../../../server/hermes/client.js";
 import { RelayCoordinator, type SyncNotifier } from "../../../server/relay/coordinator.js";
-import { PaseoRelayBridge } from "../../../server/relay/paseo-bridge.js";
+import {
+  isAllowOnceResolution,
+  PaseoRelayBridge,
+} from "../../../server/relay/paseo-bridge.js";
 import {
   DEFAULT_SETTINGS,
   RELAY_SETTINGS,
@@ -1016,6 +1019,7 @@ describe("PaseoRelayBridge", () => {
 
     expect(serverHarness.hookDisposers.map((h) => h.name).sort()).toEqual([
       "agent.archive.after",
+      "agent.close.after",
       "agent.create.after",
       "agent.permission.after",
       "agent.permission.before",
@@ -1418,13 +1422,26 @@ describe("PaseoRelayBridge", () => {
     stop();
   });
 
-  it("answerQuestion falls back to deny + sendPrompt when respondToPermission throws or no turn starts within turnStartGraceMs", async () => {
+  it("answerQuestion skips fallback when worker stays running or finishes turn via agent.turn.after, and falls back when idle, still pending, or throwing", async () => {
     const notifyBotCanonicalChat = vi.fn<SyncNotifier["notifyBotCanonicalChat"]>(
       async () => undefined,
     );
-    const agent = makeAgentSnapshot({ id: "a-stall", workspaceId: "ws-1", title: "Antigravity" });
+    const agentRunning = makeAgentSnapshot({
+      id: "a-midturn",
+      workspaceId: "ws-1",
+      title: "Midturn Worker",
+      status: "running",
+      pendingPermissions: [],
+    });
+    const agentStall = makeAgentSnapshot({
+      id: "a-stall",
+      workspaceId: "ws-1",
+      title: "Antigravity",
+      status: "idle",
+      pendingPermissions: [],
+    });
     const paseo = createMockPaseoApi({
-      agents: [agent],
+      agents: [agentRunning, agentStall],
       workspaces: [makeWorkspace({ id: "ws-1" })],
     });
     const serverHarness = createMockServerContext(paseo.api);
@@ -1440,7 +1457,17 @@ describe("PaseoRelayBridge", () => {
     });
     const stop = await bridge.start();
 
-    const hookAgent = {
+    const runningHookAgent = {
+      id: "a-midturn",
+      workspaceId: "ws-1",
+      parentAgentId: null,
+      provider: "claude",
+      cwd: "/srv/repo",
+      title: "Midturn Worker",
+      background: false,
+      metadata: {},
+    };
+    const stallHookAgent = {
       id: "a-stall",
       workspaceId: "ws-1",
       parentAgentId: null,
@@ -1451,16 +1478,73 @@ describe("PaseoRelayBridge", () => {
       metadata: {},
     };
 
+    // Case (a): worker stays "running" with cleared pendingPermissions inside the same turn -> NO duplicate deny + send.
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: runningHookAgent,
+      request: {
+        id: "req-q-midturn",
+        provider: "claude",
+        name: "ask_question",
+        kind: "question",
+        input: { questions: [{ question: "Keep going?", options: [{ label: "Yes" }] }] },
+      },
+    });
+    await bridge.answerQuestion({
+      agentId: "a-midturn",
+      requestId: "req-q-midturn",
+      answers: [{ selectedOptions: ["Yes"] }],
+    });
+    expect(paseo.respondToPermissionMock).toHaveBeenCalledTimes(1);
+    expect(paseo.respondToPermissionMock).toHaveBeenCalledWith("a-midturn", {
+      requestId: "req-q-midturn",
+      response: expect.objectContaining({ behavior: "allow" }),
+    });
+    expect(paseo.sendPromptMock).not.toHaveBeenCalled();
+
+    // Case (a2): agent.turn.after fires within grace window -> skips fallback even if agent is now idle.
+    paseo.respondToPermissionMock.mockImplementationOnce(async () => {
+      paseo.agents.set(
+        "a-midturn",
+        makeAgentSnapshot({ id: "a-midturn", workspaceId: "ws-1", status: "idle" }),
+      );
+      setTimeout(() => {
+        void serverHarness.emitHook("agent.turn.after", {
+          agent: runningHookAgent,
+          turnId: "turn-done",
+          outcome: { kind: "completed" },
+        });
+      }, 5);
+    });
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: runningHookAgent,
+      request: {
+        id: "req-q-turn-after",
+        provider: "claude",
+        name: "ask_question",
+        kind: "question",
+        input: { questions: [{ question: "Finish?" }] },
+      },
+    });
+    await bridge.answerQuestion({
+      agentId: "a-midturn",
+      requestId: "req-q-turn-after",
+      answers: [{ selectedOptions: [], customText: "Yes" }],
+    });
+    expect(paseo.respondToPermissionMock).toHaveBeenCalledTimes(2);
+    expect(paseo.sendPromptMock).not.toHaveBeenCalled();
+
+    // Case (b1): worker is "idle" after grace window -> DOES trigger deny + send fallback.
+    paseo.respondToPermissionMock.mockClear();
     paseo.respondToPermissionMock.mockImplementationOnce(async () => {
       await serverHarness.emitHook("agent.permission.after", {
-        agent: hookAgent,
+        agent: stallHookAgent,
         requestId: "req-q-stall",
         resolution: { behavior: "allow" },
       });
     });
 
     await serverHarness.emitHook("agent.permission.before", {
-      agent: hookAgent,
+      agent: stallHookAgent,
       request: {
         id: "req-q-stall",
         provider: "antigravity",
@@ -1491,15 +1575,16 @@ describe("PaseoRelayBridge", () => {
       "a-stall",
       "Target environment?: staging; use dry-run",
     );
-    expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(1);
-    expect(notifyBotCanonicalChat).toHaveBeenCalledWith(
+    expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(3);
+    expect(notifyBotCanonicalChat).toHaveBeenLastCalledWith(
       "poteto",
       expect.stringContaining("Target environment?: staging; use dry-run"),
     );
 
+    // Case (b2): respondToPermission throws -> DOES trigger deny + send fallback.
     paseo.respondToPermissionMock.mockRejectedValueOnce(new Error("updatedInput unsupported"));
     await serverHarness.emitHook("agent.permission.before", {
-      agent: hookAgent,
+      agent: stallHookAgent,
       request: {
         id: "req-q-throw",
         provider: "antigravity",
@@ -1520,7 +1605,35 @@ describe("PaseoRelayBridge", () => {
       response: { behavior: "deny", message: "Proceed?: yes proceed" },
     });
     expect(paseo.sendPromptMock).toHaveBeenLastCalledWith("a-stall", "Proceed?: yes proceed");
-    expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(2);
+    expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(4);
+
+    // Case (b3): worker stays "running" but requestId is still pending after grace -> DOES trigger fallback.
+    const stuckQuestionReq: AgentPermissionRequest = {
+      id: "req-q-still-pending",
+      provider: "antigravity",
+      name: "ask_question",
+      kind: "question",
+      input: { questions: [{ question: "Retry?" }] },
+    };
+    paseo.agents.set(
+      "a-midturn",
+      makeAgentSnapshot({
+        id: "a-midturn",
+        workspaceId: "ws-1",
+        status: "running",
+        pendingPermissions: [stuckQuestionReq],
+      }),
+    );
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: runningHookAgent,
+      request: stuckQuestionReq,
+    });
+    await bridge.answerQuestion({
+      agentId: "a-midturn",
+      requestId: "req-q-still-pending",
+      answers: [{ selectedOptions: [], customText: "yes retry" }],
+    });
+    expect(paseo.sendPromptMock).toHaveBeenLastCalledWith("a-midturn", "Retry?: yes retry");
 
     stop();
   });
@@ -1541,6 +1654,7 @@ describe("PaseoRelayBridge", () => {
         makeAgentSnapshot({
           id: "a-mid",
           workspaceId: "ws-1",
+          labels: { "hermes-bot": "pr-bot" },
           pendingPermissions: [reqMid],
         }),
       ],
@@ -1601,7 +1715,7 @@ describe("PaseoRelayBridge", () => {
     await expect(bridge.start()).rejects.toThrow("daemon warming up");
 
     const retryPromise = bridge.ensureHydrated(gatedApi);
-    await serverHarness.emitHook("agent.permission.after", {
+    const afterPromise = serverHarness.emitHook("agent.permission.after", {
       agent: {
         id: "a-mid",
         workspaceId: "ws-1",
@@ -1616,11 +1730,137 @@ describe("PaseoRelayBridge", () => {
       resolution: { behavior: "allow" },
     });
     releaseSecondCall();
-    await retryPromise;
+    await Promise.all([retryPromise, afterPromise]);
 
     expect(coordinator.getSnapshot().workers).toHaveLength(1);
     expect(coordinator.getSnapshot().needsYou).toEqual([]);
     expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(1);
+    expect(notifyBotCanonicalChat).toHaveBeenCalledWith(
+      "pr-bot",
+      expect.stringContaining("Allow: Shell"),
+    );
+  });
+
+  it("joins in-flight hydration in resolvePermission and answerQuestion so hydrated worker labels and requests are used", async () => {
+    const notifyBotCanonicalChat = vi.fn<SyncNotifier["notifyBotCanonicalChat"]>(
+      async () => undefined,
+    );
+    const reqPerm: AgentPermissionRequest = {
+      id: "req-join-perm",
+      provider: "antigravity",
+      name: "Bash",
+      kind: "tool",
+      title: "Run deploy",
+    };
+    const reqQuestion: AgentPermissionRequest = {
+      id: "req-join-q",
+      provider: "antigravity",
+      name: "ask_question",
+      kind: "question",
+      input: { questions: [{ question: "Region?" }] },
+    };
+    const paseo = createMockPaseoApi({
+      agents: [
+        makeAgentSnapshot({
+          id: "a-join",
+          workspaceId: "ws-1",
+          title: "Join worker",
+          status: "running",
+          labels: { "hermes-bot": "pr-bot" },
+          pendingPermissions: [reqPerm, reqQuestion],
+        }),
+      ],
+      workspaces: [makeWorkspace({ id: "ws-1", branch: "feat/join" })],
+    });
+
+    let releaseHydration!: () => void;
+    const hydrationGate = new Promise<void>((resolve) => {
+      releaseHydration = resolve;
+    });
+    const origList = paseo.api.agents.list;
+    function gatedList(
+      options: PaseoAgentListOptions & { subscribe: {} },
+    ): Promise<
+      PaseoAgentListResult & {
+        subscriptionId: string;
+        subscription: OwnedSubscription<PaseoAgentListResult>;
+      }
+    >;
+    function gatedList(options?: PaseoAgentListOptions): Promise<PaseoAgentListResult>;
+    function gatedList(
+      options?: PaseoAgentListOptions & { subscribe?: {} },
+    ): Promise<PaseoAgentListResult> {
+      if (options?.subscribe) {
+        return notImplemented("agents.list(subscribe)");
+      }
+      return hydrationGate.then(() => origList(options));
+    }
+
+    const origRef = paseo.api.agents.ref.bind(paseo.api.agents);
+    const gatedApi: PaseoApi = {
+      ...paseo.api,
+      agents: {
+        ...paseo.api.agents,
+        list: gatedList,
+        ref: (agentOrId) => {
+          const handle = origRef(agentOrId);
+          return {
+            ...handle,
+            // Force refresh() to return null so labels/requests can ONLY come from joining hydrationPromise.
+            refresh: async () => null,
+            current: () => null,
+          };
+        },
+      },
+    };
+
+    const serverHarness = createMockServerContext(gatedApi);
+    const coordinator = new RelayCoordinator({
+      syncNotifier: { notifyBotCanonicalChat },
+    });
+    const bridge = new PaseoRelayBridge({
+      server: serverHarness.server,
+      coordinator,
+      turnStartGraceMs: 10,
+    });
+    const stop = await bridge.start();
+
+    const hydrationPromise = bridge.ensureHydrated(gatedApi);
+    const permPromise = bridge.resolvePermission(
+      {
+        agentId: "a-join",
+        requestId: "req-join-perm",
+        behavior: "allow",
+        selectedActionId: "allow_once",
+      },
+      gatedApi,
+    );
+    const questionPromise = bridge.answerQuestion(
+      {
+        agentId: "a-join",
+        requestId: "req-join-q",
+        answers: [{ selectedOptions: [], customText: "us-east" }],
+      },
+      gatedApi,
+    );
+
+    releaseHydration();
+    const [permRes, qRes] = await Promise.all([permPromise, questionPromise, hydrationPromise]);
+    expect(permRes).toEqual({ synced: true });
+    expect(qRes).toEqual({ synced: true });
+    expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(2);
+    expect(notifyBotCanonicalChat).toHaveBeenNthCalledWith(
+      1,
+      "pr-bot",
+      expect.stringContaining("Allow (allow_once): Run deploy"),
+    );
+    expect(notifyBotCanonicalChat).toHaveBeenNthCalledWith(
+      2,
+      "pr-bot",
+      expect.stringContaining("Answer: Region?: us-east"),
+    );
+
+    stop();
   });
 
   it("ignores background agents on agent.permission.after without sending sync messages", async () => {
@@ -1657,6 +1897,147 @@ describe("PaseoRelayBridge", () => {
 
     expect(notifyBotCanonicalChat).not.toHaveBeenCalled();
     expect(coordinator.getSnapshot().workers).toEqual([]);
+    expect(coordinator.getSnapshot().needsYou).toEqual([]);
+
+    stop();
+  });
+
+  it("recognizes underscore-delimited allow_all as non-allow-once, updates closed workers on agent.close.after, and prevents stale turn refreshes from clobbering newer turns", async () => {
+    expect(
+      isAllowOnceResolution(undefined, { behavior: "allow", selectedActionId: "allow_all" }),
+    ).toBe(false);
+    expect(
+      isAllowOnceResolution(undefined, { behavior: "allow", selectedActionId: "allow_all_tools" }),
+    ).toBe(false);
+    expect(
+      isAllowOnceResolution(
+        {
+          id: "r1",
+          provider: "claude",
+          name: "Bash",
+          kind: "tool",
+          actions: [{ id: "opt1", label: "Allow All", behavior: "allow" }],
+        },
+        { behavior: "allow", selectedActionId: "opt1" },
+      ),
+    ).toBe(false);
+    expect(
+      isAllowOnceResolution(undefined, { behavior: "allow", selectedActionId: "allow_once" }),
+    ).toBe(true);
+    expect(
+      isAllowOnceResolution(undefined, { behavior: "allow", selectedActionId: "allow" }),
+    ).toBe(true);
+
+    const paseo = createMockPaseoApi({
+      agents: [
+        makeAgentSnapshot({
+          id: "a-close",
+          workspaceId: "ws-1",
+          title: "Closeable worker",
+          status: "running",
+        }),
+      ],
+      workspaces: [makeWorkspace({ id: "ws-1" })],
+    });
+
+    let releaseFirstRefresh!: () => void;
+    const firstRefreshGate = new Promise<void>((resolve) => {
+      releaseFirstRefresh = resolve;
+    });
+    let refreshCount = 0;
+    const origRef = paseo.api.agents.ref.bind(paseo.api.agents);
+    const wrappedApi: PaseoApi = {
+      ...paseo.api,
+      agents: {
+        ...paseo.api.agents,
+        ref: (agentOrId) => {
+          const handle = origRef(agentOrId);
+          return {
+            ...handle,
+            refresh: async () => {
+              refreshCount += 1;
+              if (refreshCount === 1) {
+                await firstRefreshGate;
+                return {
+                  agent: makeAgentSnapshot({
+                    id: "a-close",
+                    workspaceId: "ws-1",
+                    title: "Closeable worker",
+                    status: "running",
+                  }),
+                  project: makeProjectPlacement("feat/relay"),
+                };
+              }
+              return handle.refresh();
+            },
+          };
+        },
+      },
+    };
+
+    const serverHarness = createMockServerContext(wrappedApi);
+    const coordinator = new RelayCoordinator({
+      syncNotifier: { notifyBotCanonicalChat: vi.fn(async () => undefined) },
+    });
+    const bridge = new PaseoRelayBridge({
+      server: serverHarness.server,
+      paseo: wrappedApi,
+      coordinator,
+    });
+    const stop = await bridge.start();
+
+    const hookAgent = {
+      id: "a-close",
+      workspaceId: "ws-1",
+      parentAgentId: null,
+      provider: "antigravity",
+      cwd: "/srv/repo",
+      title: "Closeable worker",
+      background: false,
+      metadata: {},
+    };
+
+    // Start slow agent.turn.before refresh, then finish turn via agent.turn.after (bumping epoch).
+    const slowBefore = serverHarness.emitHook("agent.turn.before", {
+      agent: hookAgent,
+      turnId: "t-1",
+    });
+    paseo.agents.set(
+      "a-close",
+      makeAgentSnapshot({
+        id: "a-close",
+        workspaceId: "ws-1",
+        title: "Closeable worker",
+        status: "idle",
+      }),
+    );
+    await serverHarness.emitHook("agent.turn.after", {
+      agent: hookAgent,
+      turnId: "t-1",
+      outcome: { kind: "completed" },
+    });
+    expect(coordinator.getSnapshot().workers[0]?.status).toBe("idle");
+
+    // Releasing the stale turn.before refresh must NOT overwrite "idle" back to "running".
+    releaseFirstRefresh();
+    await slowBefore;
+    expect(coordinator.getSnapshot().workers[0]?.status).toBe("idle");
+
+    // Add a pending permission, then fire agent.close.after (without archiving).
+    await serverHarness.emitHook("agent.permission.before", {
+      agent: hookAgent,
+      request: {
+        id: "req-before-close",
+        provider: "antigravity",
+        name: "Bash",
+        kind: "tool",
+      },
+    });
+    expect(coordinator.getSnapshot().needsYou).toHaveLength(1);
+
+    await serverHarness.emitHook("agent.close.after", { agent: hookAgent });
+    expect(coordinator.getSnapshot().workers).toHaveLength(1);
+    expect(coordinator.getSnapshot().workers[0]?.status).toBe("closed");
     expect(coordinator.getSnapshot().needsYou).toEqual([]);
 
     stop();
@@ -1820,6 +2201,16 @@ describe("index.server.ts createServerPlugin", () => {
         input: { questions: [{ question: "Deploy target?" }] },
       },
     });
+    paseo.agents.set(
+      "a-1",
+      makeAgentSnapshot({
+        id: "a-1",
+        workspaceId: "ws-1",
+        title: "Worker 1",
+        status: "idle",
+        labels: {},
+      }),
+    );
     expect(
       await serverHarness.invokeRpc(RPC_ANSWER_PASEO_QUESTION, {
         agentId: "a-1",
@@ -2109,7 +2500,7 @@ describe("index.server.ts createServerPlugin", () => {
     const cleanup = contribute(serverHarness.server);
     expect(typeof cleanup).toBe("function");
     expect(serverHarness.registeredSettingsIds).toEqual(["relay"]);
-    expect(serverHarness.hookDisposers).toHaveLength(6);
+    expect(serverHarness.hookDisposers).toHaveLength(7);
 
     await cleanup();
     expect(serverHarness.hookDisposers.every((h) => h.disposed)).toBe(true);
@@ -2384,5 +2775,277 @@ describe("index.server.ts createServerPlugin", () => {
     );
     expect(listAgentsSpy).toHaveBeenCalledTimes(1);
     await cleanupHook();
+  });
+
+  it("keeps SUB_RELAY_STATE and RPC_GET_SNAPSHOT alive on transient agents.list() failure, fans out RPC_RESOLVE_HERMES_PROMPT, swaps SUB_GROUP_ROOM on host change, and unwatches aborted SUB_BOT_SESSION swaps", async () => {
+    const paseo = createMockPaseoApi();
+    let failAgentsList = true;
+    const origList = paseo.api.agents.list;
+    function flakyList(
+      options: PaseoAgentListOptions & { subscribe: {} },
+    ): Promise<
+      PaseoAgentListResult & {
+        subscriptionId: string;
+        subscription: OwnedSubscription<PaseoAgentListResult>;
+      }
+    >;
+    function flakyList(options?: PaseoAgentListOptions): Promise<PaseoAgentListResult>;
+    function flakyList(
+      options?: PaseoAgentListOptions & { subscribe?: {} },
+    ): Promise<PaseoAgentListResult> {
+      if (options?.subscribe) {
+        return notImplemented("agents.list(subscribe)");
+      }
+      if (failAgentsList) {
+        return Promise.reject(new Error("transient daemon list error"));
+      }
+      return origList(options);
+    }
+    const flakyApi: PaseoApi = {
+      ...paseo.api,
+      agents: {
+        ...paseo.api.agents,
+        list: flakyList,
+      },
+    };
+
+    const serverHarness = createMockServerContext(flakyApi);
+    const createdClients: FakeHermesClientController[] = [];
+    let delayThirdClientResume = false;
+    let releaseDelayedResume!: () => void;
+    const delayedResumeGate = new Promise<void>((resolve) => {
+      releaseDelayedResume = resolve;
+    });
+
+    const cleanup = createServerPlugin(serverHarness.server, {
+      refreshIntervalMs: 0,
+      createHermesClient: (config) => {
+        const fake = createFakeHermesClient(config);
+        const index = createdClients.length;
+        if (index === 0) {
+          fake.setGroupLog("rm1", {
+            entries: [
+              {
+                id: "host1-e50",
+                roomId: "rm1",
+                seq: 50,
+                kind: "message",
+                sender: "pr-bot",
+                senderRole: "bot",
+                text: "@user check host1",
+                mentions: ["user"],
+                isUserEscalation: true,
+                createdAt: "2026-12-13T08:05:00.000Z",
+              },
+            ],
+            approvals: [],
+            escalation: {
+              id: "esc-host1",
+              kind: "group_escalation",
+              connectionId: config.connectionId,
+              roomId: "rm1",
+              roomName: "eng-delivery",
+              seq: 50,
+              sender: "pr-bot",
+              summary: "@user check host1",
+              createdAt: "2026-12-13T08:05:00.000Z",
+            },
+          });
+        } else if (index === 1) {
+          fake.setGroupLog("rm1", {
+            entries: [
+              {
+                id: "host2-e1",
+                roomId: "rm1",
+                seq: 1,
+                kind: "message",
+                sender: "poteto",
+                senderRole: "bot",
+                text: "Fresh room on host2",
+                mentions: [],
+                isUserEscalation: false,
+                createdAt: "2026-12-13T09:00:00.000Z",
+              },
+            ],
+            approvals: [],
+            escalation: null,
+          });
+        } else if (index === 2 && delayThirdClientResume) {
+          const origResume = fake.client.resumeSession;
+          fake.client.resumeSession = async (profile, sessionId) => {
+            await delayedResumeGate;
+            return origResume(profile, sessionId);
+          };
+        }
+        createdClients.push(fake);
+        return fake.client;
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(createdClients[0]?.client.getStatus().kind).toBe("connected");
+    });
+
+    // 1. Transient agents.list() error must NOT kill SUB_RELAY_STATE or reject RPC_GET_SNAPSHOT.
+    const snap = await serverHarness.invokeRpc(RPC_GET_SNAPSHOT, {});
+    expect(snap.connection.kind).toBe("connected");
+    const relaySub = serverHarness.startSubscription(SUB_RELAY_STATE, {});
+    await relaySub.waitForEventCount(1);
+    expect(relaySub.events[0]?.connection.kind).toBe("connected");
+    relaySub.close();
+    await relaySub.closed;
+    failAgentsList = false;
+
+    // 2. RPC_RESOLVE_HERMES_PROMPT immediately pushes prompt_resolved to open SUB_BOT_SESSION streams.
+    const botSub = serverHarness.startSubscription(SUB_BOT_SESSION, {
+      profile: "poteto",
+      sessionId: "bot-chat-poteto",
+    });
+    await botSub.waitForEventCount(1);
+    createdClients[0]?.emitEvent({
+      kind: "session_event",
+      profile: "poteto",
+      sessionId: "bot-chat-poteto",
+      event: {
+        kind: "prompt_pending",
+        profile: "poteto",
+        sessionId: "bot-chat-poteto",
+        prompt: {
+          id: "hp-rpc-clear-id",
+          kind: "hermes_prompt",
+          connectionId: "zotDebian",
+          profile: "poteto",
+          sessionId: "bot-chat-poteto",
+          promptId: "hp-rpc-clear",
+          promptKind: "approval",
+          summary: "git push",
+          createdAt: "2026-12-13T08:06:00.000Z",
+        },
+      },
+    });
+    await botSub.waitForEventCount(2);
+    await serverHarness.invokeRpc(RPC_RESOLVE_HERMES_PROMPT, {
+      promptKind: "approval",
+      profile: "poteto",
+      sessionId: "bot-chat-poteto",
+      promptId: "hp-rpc-clear",
+      choice: "once",
+    });
+    await botSub.waitForEventCount(3);
+    expect(botSub.events[2]).toEqual({
+      kind: "prompt_resolved",
+      profile: "poteto",
+      sessionId: "bot-chat-poteto",
+      promptId: "hp-rpc-clear",
+    });
+
+    // 3. Open SUB_GROUP_ROOM immediately receives attention_sync after RPC_SEND_GROUP_MESSAGE and fresh snapshot on host swap.
+    const groupSub = serverHarness.startSubscription(SUB_GROUP_ROOM, { roomId: "rm1" });
+    await groupSub.waitForEventCount(1);
+    expect(groupSub.events[0]).toMatchObject({
+      kind: "snapshot",
+      escalation: expect.objectContaining({ seq: 50 }),
+    });
+
+    // Delay getGroupLog so we verify the immediate attention_sync arrives BEFORE refreshSingleRoom finishes.
+    let releaseRefreshLog!: () => void;
+    const refreshLogGate = new Promise<void>((resolve) => {
+      releaseRefreshLog = resolve;
+    });
+    const origGetGroupLog = createdClients[0]!.client.getGroupLog;
+    createdClients[0]!.client.getGroupLog = async (roomId, roomName, sinceSeq) => {
+      await refreshLogGate;
+      return origGetGroupLog(roomId, roomName, sinceSeq);
+    };
+
+    await serverHarness.invokeRpc(RPC_SEND_GROUP_MESSAGE, {
+      roomId: "rm1",
+      text: "On it!",
+      eventId: "ev-clear-esc",
+    });
+    await groupSub.waitForEventCount(2);
+    expect(groupSub.events[1]).toMatchObject({
+      kind: "entries_append",
+      entries: [],
+      escalation: null,
+    });
+    releaseRefreshLog();
+
+    // Switch host in Settings: SUB_GROUP_ROOM must reset lastSeq (from 50 to 1) and push a fresh snapshot from host2.
+    await serverHarness.updateSettings({
+      ...DEFAULT_SETTINGS,
+      transportMode: "ssh",
+      sshHost: "host2",
+    });
+    await vi.waitFor(() => {
+      const host2Snap = groupSub.events.find(
+        (evt) => evt.kind === "snapshot" && evt.entries[0]?.id === "host2-e1",
+      );
+      expect(host2Snap).toBeDefined();
+    });
+    // Subsequent groups_changed on host2 with seq 2 (still < old host1's seq 50!) must append cleanly.
+    createdClients[1]?.setGroupLog("rm1", {
+      entries: [
+        {
+          id: "host2-e1",
+          roomId: "rm1",
+          seq: 1,
+          kind: "message",
+          sender: "poteto",
+          senderRole: "bot",
+          text: "Fresh room on host2",
+          mentions: [],
+          isUserEscalation: false,
+          createdAt: "2026-12-13T09:00:00.000Z",
+        },
+        {
+          id: "host2-e2",
+          roomId: "rm1",
+          seq: 2,
+          kind: "message",
+          sender: "pr-bot",
+          senderRole: "bot",
+          text: "Follow-up on host2",
+          mentions: [],
+          isUserEscalation: false,
+          createdAt: "2026-12-13T09:01:00.000Z",
+        },
+      ],
+      approvals: [],
+      escalation: null,
+    });
+    createdClients[1]?.emitEvent({ kind: "groups_changed", roomIds: ["rm1"] });
+    await vi.waitFor(() => {
+      const appended = groupSub.events.find(
+        (evt) =>
+          evt.kind === "entries_append" &&
+          evt.entries.some((entry) => entry.id === "host2-e2"),
+      );
+      expect(appended).toBeDefined();
+    });
+    groupSub.close();
+    await groupSub.closed;
+
+    // 4. Aborting SUB_BOT_SESSION while onClientSwap's resumeSession is in flight calls unwatchSession on nextClient.
+    delayThirdClientResume = true;
+    await serverHarness.updateSettings({
+      ...DEFAULT_SETTINGS,
+      transportMode: "ssh",
+      sshHost: "host3",
+    });
+    await vi.waitFor(() => {
+      expect(createdClients).toHaveLength(3);
+    });
+    botSub.close();
+    await botSub.closed;
+    releaseDelayedResume();
+    await vi.waitFor(() => {
+      expect(createdClients[2]?.unwatchSessionMock).toHaveBeenCalledWith(
+        "poteto",
+        "bot-chat-poteto",
+      );
+    });
+
+    await cleanup();
   });
 });

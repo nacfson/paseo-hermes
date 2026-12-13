@@ -147,9 +147,9 @@ const RawPendingPromptSchema = z.looseObject({
 });
 
 const RawOpenRequestSchema = z.looseObject({
-  id: z.string(),
+  id: z.union([z.string(), z.number()]),
   method: z.string(),
-  params: z.record(z.string(), z.unknown()).optional(),
+  params: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
 const RawSessionSnapshotSchema = z.looseObject({
@@ -192,7 +192,7 @@ const RawJsonRpcEventEnvelopeSchema = z.looseObject({
 const RawJsonRpcServerRequestSchema = z.looseObject({
   id: z.union([z.string(), z.number()]),
   method: z.string(),
-  params: z.record(z.string(), z.unknown()).optional(),
+  params: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
 const RawDirectEventFrameSchema = z.looseObject({
@@ -540,10 +540,16 @@ function parseTranscriptMessage(
   }
 
   if (row.role === "assistant") {
-    if (!text.trim() && !nonEmpty(row.reasoning)) {
+    const reasoning = nonEmpty(row.reasoning);
+    if (!text.trim() && !reasoning) {
       return null;
     }
-    return { id, kind: "assistant", text: text || (nonEmpty(row.reasoning) ?? ""), createdAt };
+    return {
+      id,
+      kind: "assistant",
+      text: text.trim().length > 0 ? text : (reasoning ?? ""),
+      createdAt,
+    };
   }
 
   if (row.role === "system") {
@@ -838,7 +844,7 @@ export function parseSessionResumeSnapshot(
     addPromptIfMissing(promptMap, {
       raw: parsedParams.data,
       promptKind: req.method,
-      explicitId: req.id,
+      explicitId: String(req.id),
       connectionId,
       profile,
       sessionId,
@@ -1407,10 +1413,14 @@ function extractMentions(text: string): string[] {
   const mentions: string[] = [];
   const seen = new Set<string>();
   for (const match of stripped.matchAll(MENTION_TOKEN_RE)) {
-    const token = match[1];
+    const rawToken = match[1];
     const startIndex = match.index ?? 0;
     // Skip email addresses such as foo@example.com.
     if (startIndex > 0 && /[A-Za-z0-9_]/.test(stripped[startIndex - 1])) {
+      continue;
+    }
+    const token = rawToken.replace(/[._:-]+$/, "");
+    if (!token) {
       continue;
     }
     const lower = token.toLowerCase();
@@ -1558,11 +1568,35 @@ function resolveGroupActorLabel(
   );
 }
 
+function isSystemOrGatewayId(value: string): boolean {
+  const lower = value.toLowerCase();
+  return lower === "gateway" || lower === "system";
+}
+
+function resolveApprovalMemberId(
+  actor: ParsedRawGroupEvent["actor"],
+  payload: Record<string, unknown>,
+): string | undefined {
+  const payloadMemberId = nonEmpty(payload.member_id);
+  if (payloadMemberId && !isSystemOrGatewayId(payloadMemberId)) {
+    return payloadMemberId;
+  }
+  if (actor?.kind === "gateway" || actor?.kind === "system") {
+    return undefined;
+  }
+  const actorId = nonEmpty(actor?.id);
+  if (actorId && !isSystemOrGatewayId(actorId)) {
+    return actorId;
+  }
+  return undefined;
+}
+
 function buildGroupApproval(input: {
   connectionId: string;
   roomId: string;
   roomName: string;
   approvalId: string;
+  memberId?: string;
   memberProfile: string;
   taskId: string;
   executionGeneration: number;
@@ -1576,6 +1610,7 @@ function buildGroupApproval(input: {
     roomId: input.roomId,
     roomName: input.roomName,
     approvalId: input.approvalId,
+    ...(input.memberId ? { memberId: input.memberId } : {}),
     memberProfile: input.memberProfile,
     taskId: input.taskId,
     executionGeneration: input.executionGeneration,
@@ -1649,6 +1684,7 @@ function parseGroupApprovalEntry(
     nonEmpty(payload.request_id) ??
     nonEmpty(payload.prompt_id) ??
     entryId;
+  const memberId = resolveApprovalMemberId(actor, payload);
   const memberProfile =
     nonEmpty(payload.member_profile) ??
     nonEmpty(actor?.profile) ??
@@ -1690,6 +1726,7 @@ function parseGroupApprovalEntry(
     seq: event.seq,
     kind: "approval_request",
     approvalId,
+    ...(memberId ? { memberId } : {}),
     memberProfile,
     taskId,
     executionGeneration,
@@ -1705,6 +1742,7 @@ function parseGroupApprovalEntry(
         roomId: effectiveRoomId,
         roomName,
         approvalId,
+        ...(memberId ? { memberId } : {}),
         memberProfile,
         taskId,
         executionGeneration,
@@ -1733,7 +1771,10 @@ function appendPendingActionApprovals(
       nonEmpty(action.approval?.request_id) ??
       nonEmpty(action.approval?.prompt_id);
     const taskId = nonEmpty(action.task_id);
-    const memberProfile = nonEmpty(action.member_profile) ?? nonEmpty(action.member_id);
+    const rawMemberId = nonEmpty(action.member_id);
+    const memberId =
+      rawMemberId && !isSystemOrGatewayId(rawMemberId) ? rawMemberId : undefined;
+    const memberProfile = nonEmpty(action.member_profile) ?? memberId;
     if (!approvalId || !taskId || !memberProfile || approvalMap.has(approvalId)) {
       continue;
     }
@@ -1744,6 +1785,7 @@ function appendPendingActionApprovals(
         roomId,
         roomName,
         approvalId,
+        ...(memberId ? { memberId } : {}),
         memberProfile,
         taskId,
         executionGeneration: action.execution_generation ?? 1,

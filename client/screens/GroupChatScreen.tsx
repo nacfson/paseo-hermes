@@ -180,7 +180,7 @@ function GroupLogEntryRow({
               @{entry.memberProfile} · Approval
             </Text>
             <Text style={[styles.resolvedTag, { color: theme.colors.foregroundMuted }]}>
-              {entry.resolved ? "Resolved" : "Pending"}
+              {entry.resolved || !inlineApproval ? "Resolved" : "Pending"}
             </Text>
           </View>
           <Text style={[styles.monoDetail, { color: theme.colors.foreground }]}>
@@ -242,7 +242,7 @@ export function GroupChatScreen({
     pinnedToBottomRef.current = true;
   }, [activeRoomId]);
 
-  const stream = useGroupRoomStream(activeRoomId);
+  const stream = useGroupRoomStream(activeRoomId, snapshot?.connection);
   const resolved = resolveGroupScreenState({
     snapshot,
     requestedRoomId,
@@ -502,7 +502,11 @@ export function GroupChatScreen({
           ) : null}
 
           {stream.error ? (
-            <ErrorBanner message={stream.error} theme={theme} />
+            <ErrorBanner
+              message={stream.error}
+              theme={theme}
+              onRetry={stream.retry}
+            />
           ) : null}
 
           {!snapshot && snapshotStatus === "connecting" ? (

@@ -370,12 +370,29 @@ export class RelayCoordinator {
     }
   }
 
+  clearWorkerPermissions(agentId: string): void {
+    let changed = false;
+    for (const [key, item] of this.paseoPermissions) {
+      if (item.agentId === agentId) {
+        this.paseoPermissions.delete(key);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.emit();
+    }
+  }
+
   recordPaseoPermissionRequest(
     agentId: string,
     workspaceId: string,
     request: AgentPermissionRequest,
     createdAt = new Date().toISOString(),
   ): void {
+    const key = paseoRequestKey(agentId, request.id);
+    if (this.syncedRequests.has(key)) {
+      return;
+    }
     const botProfile =
       this.workers.get(agentId)?.botProfile ?? this.settings.defaultOwnerBot;
     const mapped = mapPaseoPermissionToNeedsYou({
@@ -385,7 +402,7 @@ export class RelayCoordinator {
       request,
       createdAt,
     });
-    this.paseoPermissions.set(paseoRequestKey(agentId, request.id), mapped);
+    this.paseoPermissions.set(key, mapped);
     this.emit();
   }
 

@@ -123,6 +123,8 @@ describe("SshPortTunnel", () => {
       "-N",
       "-T",
       "-o",
+      "BatchMode=yes",
+      "-o",
       "ExitOnForwardFailure=yes",
       "-o",
       "ServerAliveInterval=15",
@@ -162,6 +164,12 @@ describe("SshPortTunnel", () => {
     await expect(
       new SshPortTunnel({ sshHost: "  " }).start(8642),
     ).rejects.toBeInstanceOf(SshTunnelError);
+    await expect(
+      new SshPortTunnel({ sshHost: "-oProxyCommand=id" }).start(8642),
+    ).rejects.toMatchObject({ code: "invalid_config" });
+    await expect(
+      new SshPortTunnel({ sshHost: "zotDebian extra" }).start(8642),
+    ).rejects.toMatchObject({ code: "invalid_config" });
   });
 
   it("rejects immediately if ssh exits before loopback port becomes ready", async () => {

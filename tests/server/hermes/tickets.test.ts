@@ -80,7 +80,7 @@ function captureWrittenLines(stream: PassThrough): string[] {
 }
 
 describe("buildTicketsCommand", () => {
-  it("builds SSH command with BatchMode=yes for zotDebian", () => {
+  it("builds SSH command with BatchMode=yes and keepalives for zotDebian", () => {
     const result = buildTicketsCommand({
       mode: "ssh",
       sshHost: "zotDebian",
@@ -91,6 +91,10 @@ describe("buildTicketsCommand", () => {
       "-T",
       "-o",
       "BatchMode=yes",
+      "-o",
+      "ServerAliveInterval=15",
+      "-o",
+      "ServerAliveCountMax=3",
       "zotDebian",
       "hermes",
       "gateway",
@@ -102,6 +106,10 @@ describe("buildTicketsCommand", () => {
       "-T",
       "-o",
       "BatchMode=yes",
+      "-o",
+      "ServerAliveInterval=15",
+      "-o",
+      "ServerAliveCountMax=3",
       "zotDebian",
       "hermes",
       "gateway",
@@ -152,7 +160,7 @@ describe("buildTicketsCommand", () => {
     expect(localWithEmpty).toEqual(localWithUndefined);
   });
 
-  it("honors non-empty sshCommand and hermesCommand overrides and rejects empty sshHost", () => {
+  it("honors non-empty sshCommand and hermesCommand overrides and rejects empty or unsafe sshHost", () => {
     const sshCustom = buildTicketsCommand({
       mode: "ssh",
       sshHost: "zotDebian",
@@ -165,6 +173,10 @@ describe("buildTicketsCommand", () => {
         "-T",
         "-o",
         "BatchMode=yes",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
         "zotDebian",
         "/opt/hermes/bin/hermes",
         "gateway",
@@ -187,6 +199,20 @@ describe("buildTicketsCommand", () => {
       buildTicketsCommand({
         mode: "ssh",
         sshHost: "   ",
+      }),
+    ).toThrow(HermesTicketError);
+
+    expect(() =>
+      buildTicketsCommand({
+        mode: "ssh",
+        sshHost: "-oProxyCommand=id",
+      }),
+    ).toThrow(HermesTicketError);
+
+    expect(() =>
+      buildTicketsCommand({
+        mode: "ssh",
+        sshHost: "zotDebian extra-arg",
       }),
     ).toThrow(HermesTicketError);
   });
@@ -238,6 +264,10 @@ describe("HermesTicketBroker", () => {
       "-T",
       "-o",
       "BatchMode=yes",
+      "-o",
+      "ServerAliveInterval=15",
+      "-o",
+      "ServerAliveCountMax=3",
       "zotDebian",
       "hermes",
       "gateway",
@@ -375,6 +405,37 @@ describe("HermesTicketBroker", () => {
     });
 
     await broker.close();
+  });
+
+  it("strips IPv6 brackets from api_origin in hello payload", async () => {
+    const child = new FakeChildProcess();
+    const broker = new HermesTicketBroker({
+      mode: "local",
+      sshHost: "zotDebian",
+      spawnProcess: () => {
+        queueMicrotask(() => {
+          child.stdout.write(
+            `${JSON.stringify({
+              type: "hello",
+              protocol: 1,
+              endpoint: {
+                api_origin: "http://[::1]:18642",
+              },
+            })}\n`,
+          );
+        });
+        return child;
+      },
+    });
+
+    try {
+      await expect(broker.start()).resolves.toEqual({
+        host: "::1",
+        port: 18642,
+      });
+    } finally {
+      await broker.close();
+    }
   });
 
   it("throws typed HermesTicketError for profile_not_served and redacts previously minted tickets", async () => {
@@ -566,20 +627,23 @@ describe("HermesTicketBroker", () => {
         defaultSpawnProcess(process.execPath, ["-e", script], options),
     });
 
-    await expect(broker.start()).resolves.toEqual({
-      host: "127.0.0.1",
-      port: 9444,
-      profileId: "default",
-    });
-    await expect(broker.mintInteractive()).resolves.toEqual({
-      ticket: "real-os-ticket-1",
-      expiresInSeconds: 60,
-    });
-    await expect(broker.mintHttp("poteto")).resolves.toEqual({
-      ticket: "real-os-ticket-2",
-      expiresInSeconds: 60,
-    });
-    await broker.close();
+    try {
+      await expect(broker.start()).resolves.toEqual({
+        host: "127.0.0.1",
+        port: 9444,
+        profileId: "default",
+      });
+      await expect(broker.mintInteractive()).resolves.toEqual({
+        ticket: "real-os-ticket-1",
+        expiresInSeconds: 60,
+      });
+      await expect(broker.mintHttp("poteto")).resolves.toEqual({
+        ticket: "real-os-ticket-2",
+        expiresInSeconds: 60,
+      });
+    } finally {
+      await broker.close();
+    }
   });
 
   it("preserves exit code and trailing stderr when stdout closes before child exit and close", async () => {

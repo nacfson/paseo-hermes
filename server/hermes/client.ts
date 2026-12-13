@@ -199,7 +199,7 @@ const EventEnvelopeSchema = z.looseObject({
   session_id: z.string().nullable().optional(),
   sessionId: z.string().nullable().optional(),
   profile: z.string().nullable().optional(),
-  execution_generation: z.number().int().optional(),
+  execution_generation: z.number().int().nullable().optional(),
   payload: z.record(z.string(), z.unknown()).nullable().optional(),
   params: z.record(z.string(), z.unknown()).nullable().optional(),
 });
@@ -207,28 +207,28 @@ const EventEnvelopeSchema = z.looseObject({
 const RawResumePromptMetaSchema = z.looseObject({
   prompt_id: z.string().nullable().optional(),
   request_id: z.string().nullable().optional(),
-  execution_generation: z.number().int().optional(),
+  execution_generation: z.number().int().nullable().optional(),
 });
 
 const RawResumeOpenRequestSchema = z.looseObject({
   id: z.union([z.string(), z.number()]),
   method: z.string().optional(),
-  execution_generation: z.number().int().optional(),
+  execution_generation: z.number().int().nullable().optional(),
   params: z
     .looseObject({
       prompt_id: z.string().nullable().optional(),
       request_id: z.string().nullable().optional(),
-      execution_generation: z.number().int().optional(),
+      execution_generation: z.number().int().nullable().optional(),
     })
     .nullable()
     .optional(),
 });
 
 const RawResumeMetadataSchema = z.looseObject({
-  execution_generation: z.number().int().optional(),
+  execution_generation: z.number().int().nullable().optional(),
   info: z
     .looseObject({
-      execution_generation: z.number().int().optional(),
+      execution_generation: z.number().int().nullable().optional(),
     })
     .nullable()
     .optional(),
@@ -315,6 +315,7 @@ export class HermesGatewayClient {
     status: { kind: "disconnected" },
   };
   private broker: TicketBrokerLike | null = null;
+  private brokerRestartPromise: Promise<TicketBrokerLike> | null = null;
   private tunnel: PortTunnelLike | null = null;
   private endpoint: GatewayEndpointInfo | null = null;
   private httpTarget: { host: string; port: number } | null = null;
@@ -409,6 +410,10 @@ export class HermesGatewayClient {
     this.abortInFlightAttempt(reconnectError);
     this.serverRequestIds.clear();
     this.rejectAllPending(reconnectError);
+    this.setState({
+      kind: "disconnected",
+      status: { kind: "disconnected" },
+    });
     await this.closeTransport();
     if (this.epoch !== myEpoch) {
       throw new HermesGatewayError(
@@ -1314,19 +1319,109 @@ export class HermesGatewayClient {
     }
   }
 
-  private async mintHttpTicket(profile?: string): Promise<TicketMintResult> {
-    const broker = this.broker;
-    if (!broker || this.state.kind !== "connected") {
+  private async restartBrokerOnly(
+    failedBroker: TicketBrokerLike | null,
+    expectedEpoch: number,
+  ): Promise<TicketBrokerLike> {
+    if (this.epoch !== expectedEpoch || this.state.kind !== "connected") {
       throw new HermesGatewayError(
         "not_connected",
         "Hermes gateway client is not connected",
       );
     }
+    if (this.broker !== null && this.broker !== failedBroker) {
+      return this.broker;
+    }
+    if (this.brokerRestartPromise) {
+      return this.brokerRestartPromise;
+    }
+
+    const restartPromise = (async (): Promise<TicketBrokerLike> => {
+      if (failedBroker) {
+        if (this.broker === failedBroker) {
+          this.broker = null;
+        }
+        await failedBroker.close().catch(() => undefined);
+      }
+      if (this.epoch !== expectedEpoch || this.state.kind !== "connected") {
+        throw new HermesGatewayError(
+          "not_connected",
+          "Hermes gateway client is not connected",
+        );
+      }
+
+      const nextBroker = this.createBroker(this.config);
+      this.broker = nextBroker;
+      try {
+        const startedEndpoint = await nextBroker.start();
+        if (this.epoch !== expectedEpoch || this.state.kind !== "connected") {
+          if (this.broker === nextBroker) {
+            this.broker = null;
+          }
+          await nextBroker.close().catch(() => undefined);
+          throw new HermesGatewayError(
+            "not_connected",
+            "Hermes gateway client is not connected",
+          );
+        }
+        this.endpoint = startedEndpoint;
+        return nextBroker;
+      } catch (error) {
+        if (this.broker === nextBroker) {
+          this.broker = null;
+        }
+        await nextBroker.close().catch(() => undefined);
+        throw error;
+      }
+    })();
+
+    const tracked = restartPromise.finally(() => {
+      if (this.brokerRestartPromise === tracked) {
+        this.brokerRestartPromise = null;
+      }
+    });
+    this.brokerRestartPromise = tracked;
+    return tracked;
+  }
+
+  private async mintHttpTicket(profile?: string): Promise<TicketMintResult> {
+    if (this.state.kind !== "connected") {
+      throw new HermesGatewayError(
+        "not_connected",
+        "Hermes gateway client is not connected",
+      );
+    }
+    const myEpoch = this.epoch;
+    const initialBroker = this.broker;
+    if (!initialBroker) {
+      try {
+        const freshBroker = await this.restartBrokerOnly(null, myEpoch);
+        const result = await freshBroker.mintHttp(profile);
+        this.rememberSecret(result.ticket);
+        return result;
+      } catch (error) {
+        throw this.toGatewayError("ticket_mint_failed", error);
+      }
+    }
     try {
-      const result = await broker.mintHttp(profile);
+      const result = await initialBroker.mintHttp(profile);
       this.rememberSecret(result.ticket);
       return result;
     } catch (error) {
+      if (
+        this.isDeadBrokerError(error) &&
+        this.epoch === myEpoch &&
+        this.state.kind === "connected"
+      ) {
+        try {
+          const freshBroker = await this.restartBrokerOnly(initialBroker, myEpoch);
+          const retryResult = await freshBroker.mintHttp(profile);
+          this.rememberSecret(retryResult.ticket);
+          return retryResult;
+        } catch (retryError) {
+          throw this.toGatewayError("ticket_mint_failed", retryError);
+        }
+      }
       throw this.toGatewayError("ticket_mint_failed", error);
     }
   }
@@ -1388,6 +1483,24 @@ export class HermesGatewayClient {
               return;
             }
             chunks.push(buf);
+          });
+
+          res.on("error", (error) => {
+            fail(
+              "http_error",
+              `Hermes HTTP GET ${pathWithQuery} stream error: ${error.message}`,
+              res.statusCode,
+            );
+          });
+
+          res.on("close", () => {
+            if (!settled && !res.complete) {
+              fail(
+                "http_error",
+                `Hermes HTTP GET ${pathWithQuery} closed prematurely`,
+                res.statusCode,
+              );
+            }
           });
 
           res.on("end", () => {
@@ -1558,7 +1671,7 @@ export class HermesGatewayClient {
     profile: string,
     sessionId: string,
     promptId: string | undefined,
-    generation: number | undefined,
+    generation: number | null | undefined,
   ): void {
     if (!promptId || typeof generation !== "number") {
       return;
@@ -1710,6 +1823,7 @@ export class HermesGatewayClient {
     const broker = this.broker;
     this.tunnel = null;
     this.broker = null;
+    this.brokerRestartPromise = null;
     this.endpoint = null;
     this.httpTarget = null;
     await Promise.allSettled([

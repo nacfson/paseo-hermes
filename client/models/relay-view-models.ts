@@ -497,6 +497,29 @@ function mergeGroupEntries(
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
 }
 
+function reconcileGroupApprovalEntries(
+  entries: readonly GroupLogEntry[],
+  approvals: readonly GroupApprovalItem[],
+): GroupLogEntry[] {
+  const activeApprovalIds = new Set(approvals.map((approval) => approval.approvalId));
+  let changed = false;
+  const next = entries.map((entry) => {
+    if (entry.kind !== "approval_request") {
+      return entry;
+    }
+    const nextResolved = !activeApprovalIds.has(entry.approvalId);
+    if (entry.resolved === nextResolved) {
+      return entry;
+    }
+    changed = true;
+    return {
+      ...entry,
+      resolved: nextResolved,
+    };
+  });
+  return changed ? next : [...entries];
+}
+
 /** Pure reducer applying `GroupStreamEvent` updates for a single `roomId` stream. */
 export function reduceGroupRoomStream(
   state: GroupRoomStreamState,
@@ -511,24 +534,29 @@ export function reduceGroupRoomStream(
       return {
         ...state,
         room: event.room,
-        entries: mergeGroupEntries([], event.entries),
+        entries: reconcileGroupApprovalEntries(
+          mergeGroupEntries([], event.entries),
+          event.approvals,
+        ),
         approvals: [...event.approvals],
         escalation: event.escalation,
         streamError: null,
         hasLoaded: true,
       };
-    case "entries_append":
+    case "entries_append": {
+      const merged =
+        event.entries.length > 0
+          ? mergeGroupEntries(state.entries, event.entries)
+          : state.entries;
       return {
         ...state,
         room: event.room ?? state.room,
-        entries:
-          event.entries.length > 0
-            ? mergeGroupEntries(state.entries, event.entries)
-            : state.entries,
+        entries: reconcileGroupApprovalEntries(merged, event.approvals),
         approvals: [...event.approvals],
         escalation: event.escalation,
         streamError: null,
       };
+    }
     case "error":
       return {
         ...state,
@@ -540,6 +568,25 @@ export function reduceGroupRoomStream(
       return state;
     }
   }
+}
+
+/** Computes a deduplicated auto-retry key when an enabled stream is errored and Hermes is connected. */
+export function getStreamAutoRetryKey(input: {
+  readonly enabled: boolean;
+  readonly targetKey: string;
+  readonly streamStatus: "idle" | "connecting" | "live" | "closed" | "error";
+  readonly connectionStatus: ConnectionStatus | undefined;
+  readonly lastAutoRetryKey: string | null;
+}): string | null {
+  if (
+    !input.enabled ||
+    input.streamStatus !== "error" ||
+    input.connectionStatus?.kind !== "connected"
+  ) {
+    return null;
+  }
+  const candidateKey = `${input.targetKey}\0${input.connectionStatus.connectedAt}`;
+  return input.lastAutoRetryKey === candidateKey ? null : candidateKey;
 }
 
 export function createQuestionDrafts(questionCount: number): QuestionDraft[] {

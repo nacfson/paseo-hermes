@@ -116,6 +116,7 @@ export interface ServerPluginDependencies {
 type RoomUpdatePayload =
   | {
       readonly kind: "log";
+      readonly client: HermesClientLike;
       readonly room: GroupRoomSummary | null;
       readonly log: HermesGroupLogResult;
     }
@@ -124,6 +125,7 @@ type RoomUpdatePayload =
     }
   | {
       readonly kind: "error";
+      readonly client: HermesClientLike;
       readonly message: string;
     };
 
@@ -392,9 +394,9 @@ export function createServerPlugin(
             return;
           }
           coordinator.setGroupAttention(group.roomId, log.approvals, log.escalation);
-          emitRoomUpdate(group.roomId, { kind: "log", room: group, log });
+          emitRoomUpdate(group.roomId, { kind: "log", client, room: group, log });
         } catch (error) {
-          emitRoomUpdate(group.roomId, { kind: "error", message: errorMessage(error) });
+          emitRoomUpdate(group.roomId, { kind: "error", client, message: errorMessage(error) });
         }
       }),
     );
@@ -413,9 +415,9 @@ export function createServerPlugin(
         return;
       }
       coordinator.setGroupAttention(roomId, log.approvals, log.escalation);
-      emitRoomUpdate(roomId, { kind: "log", room: existingGroup, log });
+      emitRoomUpdate(roomId, { kind: "log", client, room: existingGroup, log });
     } catch (error) {
-      emitRoomUpdate(roomId, { kind: "error", message: errorMessage(error) });
+      emitRoomUpdate(roomId, { kind: "error", client, message: errorMessage(error) });
     }
   }
 
@@ -612,9 +614,19 @@ export function createServerPlugin(
     return null;
   }
 
+  function currentRoomApprovals(roomId: string): GroupApprovalItem[] {
+    const approvals: GroupApprovalItem[] = [];
+    for (const item of coordinator.getSnapshot().needsYou) {
+      if (item.kind === "group_approval" && item.roomId === roomId) {
+        approvals.push(item);
+      }
+    }
+    return approvals;
+  }
+
   // Register RPC and subscription handlers synchronously before startup awaits settle.
   server.handle(RPC_GET_SNAPSHOT, async (_input, context) => {
-    await bridge.ensureHydrated(context.paseo);
+    await bridge.ensureHydrated(context.paseo).catch(() => undefined);
     return coordinator.getSnapshot();
   });
 
@@ -631,6 +643,7 @@ export function createServerPlugin(
     const eventId = nonEmpty(input.eventId) ?? randomUUID();
     await client.sendGroupMessage(input.roomId, input.text, eventId);
     coordinator.clearGroupEscalation(input.roomId);
+    emitRoomUpdate(input.roomId, { kind: "attention_sync" });
     void refreshSingleRoom(client, input.roomId);
     const ok: true = true;
     return { ok, eventId };
@@ -692,6 +705,15 @@ export function createServerPlugin(
       });
     }
     removeSessionPrompt(input.profile, input.sessionId, input.promptId);
+    const resolvedEvent: SessionStreamEvent = {
+      kind: "prompt_resolved",
+      profile: input.profile,
+      sessionId: input.sessionId,
+      promptId: input.promptId,
+    };
+    for (const listener of [...sessionEventListeners]) {
+      listener(input.profile, input.sessionId, resolvedEvent);
+    }
     const ok: true = true;
     return { ok };
   });
@@ -742,7 +764,7 @@ export function createServerPlugin(
     if (context.signal.aborted || pluginAbort.signal.aborted) {
       return;
     }
-    await bridge.ensureHydrated(context.paseo);
+    await bridge.ensureHydrated(context.paseo).catch(() => undefined);
     if (context.signal.aborted || pluginAbort.signal.aborted) {
       return;
     }
@@ -828,6 +850,12 @@ export function createServerPlugin(
         .resumeSession(input.profile, activeSessionId)
         .then((nextSnapshot) => {
           if (context.signal.aborted || pluginAbort.signal.aborted || currentClient !== nextClient) {
+            const counts = watchedSessionCounts.get(nextClient);
+            const count =
+              counts?.get(sessionPromptKey(input.profile, nextSnapshot.sessionId)) ?? 0;
+            if (count === 0) {
+              nextClient.unwatchSession(input.profile, nextSnapshot.sessionId);
+            }
             return;
           }
           activeSessionId = nextSnapshot.sessionId;
@@ -844,6 +872,9 @@ export function createServerPlugin(
           });
         })
         .catch((error) => {
+          if (context.signal.aborted || pluginAbort.signal.aborted || currentClient !== nextClient) {
+            return;
+          }
           enqueuePush({
             kind: "error",
             profile: input.profile,
@@ -900,6 +931,10 @@ export function createServerPlugin(
     }
     coordinator.setGroupAttention(input.roomId, initialLog.approvals, initialLog.escalation);
 
+    let activeStreamClient = client;
+    let targetClient = client;
+    let swapSeq = 0;
+
     let lastSeq = initialLog.entries.reduce((max, entry) => Math.max(max, entry.seq), -1);
     let lastRoom = room;
     let lastApprovals = initialLog.approvals;
@@ -926,6 +961,9 @@ export function createServerPlugin(
 
     const listener = (update: RoomUpdatePayload) => {
       if (update.kind === "error") {
+        if (update.client !== activeStreamClient) {
+          return;
+        }
         enqueuePush({
           kind: "error",
           roomId: input.roomId,
@@ -936,6 +974,7 @@ export function createServerPlugin(
 
       if (update.kind === "attention_sync") {
         const escalation = currentRoomEscalation(input.roomId);
+        lastApprovals = currentRoomApprovals(input.roomId);
         const nextFingerprint = JSON.stringify({
           room: lastRoom,
           approvals: lastApprovals,
@@ -953,6 +992,10 @@ export function createServerPlugin(
           approvals: lastApprovals,
           escalation,
         });
+        return;
+      }
+
+      if (update.client !== activeStreamClient) {
         return;
       }
 
@@ -984,12 +1027,87 @@ export function createServerPlugin(
       });
     };
 
+    const onClientSwap = (nextClient: HermesClientLike) => {
+      if (context.signal.aborted || pluginAbort.signal.aborted || nextClient === targetClient) {
+        return;
+      }
+      targetClient = nextClient;
+      const mySwap = ++swapSeq;
+      void (async () => {
+        try {
+          let nextRoom =
+            coordinator.getSnapshot().groups.find((entry) => entry.roomId === input.roomId) ?? null;
+          if (!nextRoom) {
+            const groups = await nextClient.listGroups();
+            if (
+              context.signal.aborted ||
+              pluginAbort.signal.aborted ||
+              targetClient !== nextClient ||
+              swapSeq !== mySwap
+            ) {
+              return;
+            }
+            if (activeClient === nextClient) {
+              coordinator.setGroups(groups);
+            }
+            nextRoom = groups.find((entry) => entry.roomId === input.roomId) ?? null;
+          }
+          const nextRoomName = nextRoom?.name ?? input.roomId;
+          const nextLog = await nextClient.getGroupLog(input.roomId, nextRoomName);
+          if (
+            context.signal.aborted ||
+            pluginAbort.signal.aborted ||
+            targetClient !== nextClient ||
+            swapSeq !== mySwap
+          ) {
+            return;
+          }
+          if (activeClient === nextClient) {
+            coordinator.setGroupAttention(input.roomId, nextLog.approvals, nextLog.escalation);
+          }
+          activeStreamClient = nextClient;
+          lastSeq = nextLog.entries.reduce((max, entry) => Math.max(max, entry.seq), -1);
+          lastRoom = nextRoom;
+          lastApprovals = nextLog.approvals;
+          const nextEscalation = currentRoomEscalation(input.roomId);
+          lastStateFingerprint = JSON.stringify({
+            room: lastRoom,
+            approvals: lastApprovals,
+            escalation: nextEscalation,
+          });
+          enqueuePush({
+            kind: "snapshot",
+            roomId: input.roomId,
+            room: nextRoom,
+            entries: nextLog.entries,
+            approvals: nextLog.approvals,
+            escalation: nextEscalation,
+          });
+        } catch (error) {
+          if (
+            context.signal.aborted ||
+            pluginAbort.signal.aborted ||
+            targetClient !== nextClient ||
+            swapSeq !== mySwap
+          ) {
+            return;
+          }
+          enqueuePush({
+            kind: "error",
+            roomId: input.roomId,
+            message: errorMessage(error),
+          });
+        }
+      })();
+    };
+
     let listeners = roomUpdateListeners.get(input.roomId);
     if (!listeners) {
       listeners = new Set();
       roomUpdateListeners.set(input.roomId, listeners);
     }
     listeners.add(listener);
+    clientSwapListeners.add(onClientSwap);
 
     try {
       enqueuePush({
@@ -1002,6 +1120,7 @@ export function createServerPlugin(
       });
       await waitForAbort(context.signal, pluginAbort.signal);
     } finally {
+      clientSwapListeners.delete(onClientSwap);
       const currentSet = roomUpdateListeners.get(input.roomId);
       if (currentSet) {
         currentSet.delete(listener);

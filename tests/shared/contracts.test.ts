@@ -268,5 +268,79 @@ describe("shared contracts", () => {
       escalation: null,
     });
     expect(groupEvent.kind).toBe("entries_append");
+
+    const approvalWithMemberId = SUB_GROUP_ROOM.event.parse({
+      kind: "snapshot",
+      roomId: "rm1",
+      room: null,
+      entries: [
+        {
+          id: "e-ap1",
+          roomId: "rm1",
+          seq: 13,
+          kind: "approval_request",
+          approvalId: "ap-distinct",
+          memberId: "member-uuid-42",
+          memberProfile: "poteto",
+          taskId: "t-1",
+          executionGeneration: 1,
+          commandOrDetail: "git push",
+          resolved: false,
+          createdAt: "2026-12-13T08:00:06Z",
+        },
+      ],
+      approvals: [
+        {
+          id: "ga-distinct",
+          kind: "group_approval",
+          connectionId: "zotDebian",
+          roomId: "rm1",
+          roomName: "eng-delivery",
+          approvalId: "ap-distinct",
+          memberId: "member-uuid-42",
+          memberProfile: "poteto",
+          taskId: "t-1",
+          executionGeneration: 1,
+          commandOrDetail: "git push",
+          createdAt: "2026-12-13T08:00:06Z",
+        },
+      ],
+      escalation: null,
+    });
+    expect(approvalWithMemberId.kind).toBe("snapshot");
+    if (approvalWithMemberId.kind === "snapshot") {
+      expect(approvalWithMemberId.approvals[0]?.memberId).toBe("member-uuid-42");
+      expect(approvalWithMemberId.entries[0]).toMatchObject({
+        kind: "approval_request",
+        memberId: "member-uuid-42",
+        memberProfile: "poteto",
+      });
+    }
+
+    expect(() =>
+      SUB_GROUP_ROOM.event.parse({
+        kind: "snapshot",
+        roomId: "rm1",
+        room: null,
+        entries: [],
+        approvals: [
+          {
+            id: "ga-empty-member",
+            kind: "group_approval",
+            connectionId: "zotDebian",
+            roomId: "rm1",
+            roomName: "eng-delivery",
+            approvalId: "ap-empty",
+            memberId: "",
+            memberProfile: "poteto",
+            taskId: "t-1",
+            executionGeneration: 1,
+            commandOrDetail: "git push",
+            createdAt: "2026-12-13T08:00:06Z",
+          },
+        ],
+        escalation: null,
+      }),
+    ).toThrow();
   });
 });

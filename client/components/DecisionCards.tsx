@@ -711,7 +711,7 @@ export function DecisionCard({
                     void runAction(option.choice, async () => {
                       await resolveGroupApproval({
                         roomId: item.roomId,
-                        memberId: item.memberProfile,
+                        memberId: item.memberId ?? item.memberProfile,
                         taskId: item.taskId,
                         executionGeneration: item.executionGeneration,
                         requestId: item.approvalId,
@@ -724,7 +724,7 @@ export function DecisionCard({
               ))}
               {renderNavButton("Open Room", {
                 screenId: "group-chat",
-                params: { roomId: item.roomId },
+                params: { roomId: item.roomId, roomName: item.roomName },
               })}
             </View>
           </View>
@@ -746,7 +746,7 @@ export function DecisionCard({
             <View style={styles.actionsRow}>
               {renderNavButton("Open Room", {
                 screenId: "group-chat",
-                params: { roomId: item.roomId },
+                params: { roomId: item.roomId, roomName: item.roomName },
               })}
               <ActionButton
                 label="Dismiss"

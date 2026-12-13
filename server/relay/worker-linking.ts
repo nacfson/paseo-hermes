@@ -25,18 +25,20 @@ type PaseoQuestionItem = Extract<
   { kind: "paseo_question" }
 >["questions"][number];
 
+const MAX_JSON_PREVIEW_CHARS = 1_000;
+
 const RawQuestionOptionSchema = z.union([
   z.string().transform((label) => ({ label })),
   z.looseObject({
     label: z.string(),
-    description: z.string().optional(),
+    description: z.string().nullish(),
   }),
 ]);
 
 const RawQuestionItemSchema = z.looseObject({
   question: z.string(),
-  options: z.array(RawQuestionOptionSchema).optional(),
-  multiSelect: z.boolean().optional(),
+  options: z.array(RawQuestionOptionSchema).nullish(),
+  multiSelect: z.boolean().nullish(),
 });
 
 const RawQuestionsInputSchema = z.looseObject({
@@ -92,6 +94,9 @@ function safeJsonPreview(value: unknown): string | undefined {
     const serialized = JSON.stringify(value);
     if (!serialized || serialized === "{}" || serialized === "[]") {
       return undefined;
+    }
+    if (serialized.length > MAX_JSON_PREVIEW_CHARS) {
+      return `${serialized.slice(0, MAX_JSON_PREVIEW_CHARS - 3)}...`;
     }
     return serialized;
   } catch {

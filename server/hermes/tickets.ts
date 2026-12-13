@@ -404,7 +404,14 @@ function parseApiOrigin(apiOrigin: string): { host: string; port: number } | nul
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return null;
   }
-  return { host: parsed.hostname, port };
+  const host =
+    parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
+      ? parsed.hostname.slice(1, -1)
+      : parsed.hostname;
+  if (!host) {
+    return null;
+  }
+  return { host, port };
 }
 
 function toGatewayEndpointInfo(
@@ -451,6 +458,21 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
   return text.replace(pattern, "[REDACTED]");
 }
 
+/** Validates an SSH host alias/destination to block empty values and SSH option injection. */
+export function validateSshHost<E extends Error>(
+  rawHost: string,
+  createError: (message: string) => E,
+): string {
+  const sshHost = rawHost.trim();
+  if (!sshHost) {
+    throw createError("sshHost must be non-empty in ssh mode");
+  }
+  if (sshHost.startsWith("-") || /\s/.test(sshHost)) {
+    throw createError("sshHost must not start with '-' or contain whitespace");
+  }
+  return sshHost;
+}
+
 /** Resolves the command and arguments used to launch `hermes gateway tickets --serve`. */
 export function buildTicketsCommand(config: TicketsCommandConfig): {
   command: string;
@@ -463,13 +485,10 @@ export function buildTicketsCommand(config: TicketsCommandConfig): {
       args: ["gateway", "tickets", "--serve"],
     };
   }
-  const sshHost = config.sshHost.trim();
-  if (!sshHost) {
-    throw new HermesTicketError(
-      "invalid_request",
-      "sshHost must be non-empty in ssh mode",
-    );
-  }
+  const sshHost = validateSshHost(
+    config.sshHost,
+    (message) => new HermesTicketError("invalid_request", message),
+  );
   const sshCommand = resolveCommandOverride(config.sshCommand, "ssh");
   return {
     command: sshCommand,
@@ -477,6 +496,10 @@ export function buildTicketsCommand(config: TicketsCommandConfig): {
       "-T",
       "-o",
       "BatchMode=yes",
+      "-o",
+      "ServerAliveInterval=15",
+      "-o",
+      "ServerAliveCountMax=3",
       sshHost,
       hermesCommand,
       "gateway",

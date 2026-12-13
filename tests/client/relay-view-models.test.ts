@@ -1,6 +1,7 @@
+import { defineSubscription } from "@getpaseo/plugin";
 import { subscribePluginRpc } from "@getpaseo/plugin/client/host";
 import { describe, expect, it, vi } from "vitest";
-import { SUB_RELAY_STATE } from "../../shared/contracts.js";
+import { SUB_BOT_SESSION, SUB_RELAY_STATE } from "../../shared/contracts.js";
 import {
   createIdleRelayContract,
   createRelaySnapshotRegistry,
@@ -13,6 +14,7 @@ import {
   createInitialGroupRoomState,
   createQuestionDrafts,
   filterWorkersForScope,
+  getStreamAutoRetryKey,
   reduceBotSessionStream,
   reduceGroupRoomStream,
   resolveWorkspaceOwnerBadge,
@@ -545,6 +547,207 @@ describe("stream reducers", () => {
       message: "Wrong room",
     });
     expect(ignored.streamError).toBeNull();
+  });
+
+  it("reconciles inline approval_request entries against authoritative approvals on entries_append and attention_sync", () => {
+    let state = createInitialGroupRoomState("rm-eng");
+    const room = makeGroup({ roomId: "rm-eng" });
+
+    state = reduceGroupRoomStream(state, {
+      kind: "snapshot",
+      roomId: "rm-eng",
+      room,
+      entries: [
+        {
+          id: "ev-ap-1",
+          roomId: "rm-eng",
+          seq: 1,
+          kind: "approval_request",
+          approvalId: "ap-1",
+          memberId: "member-1",
+          memberProfile: "poteto",
+          taskId: "t-1",
+          executionGeneration: 1,
+          commandOrDetail: "git push",
+          resolved: false,
+          createdAt: "2026-12-13T08:00:01Z",
+        },
+        {
+          id: "ev-ap-2",
+          roomId: "rm-eng",
+          seq: 2,
+          kind: "approval_request",
+          approvalId: "ap-2",
+          memberId: "member-2",
+          memberProfile: "pr-bot",
+          taskId: "t-2",
+          executionGeneration: 1,
+          commandOrDetail: "npm publish",
+          resolved: false,
+          createdAt: "2026-12-13T08:00:02Z",
+        },
+      ],
+      approvals: [
+        {
+          id: "ga-1",
+          kind: "group_approval",
+          connectionId: "zotDebian",
+          roomId: "rm-eng",
+          roomName: "eng-delivery",
+          approvalId: "ap-1",
+          memberId: "member-1",
+          memberProfile: "poteto",
+          taskId: "t-1",
+          executionGeneration: 1,
+          commandOrDetail: "git push",
+          createdAt: "2026-12-13T08:00:01Z",
+        },
+        {
+          id: "ga-2",
+          kind: "group_approval",
+          connectionId: "zotDebian",
+          roomId: "rm-eng",
+          roomName: "eng-delivery",
+          approvalId: "ap-2",
+          memberId: "member-2",
+          memberProfile: "pr-bot",
+          taskId: "t-2",
+          executionGeneration: 1,
+          commandOrDetail: "npm publish",
+          createdAt: "2026-12-13T08:00:02Z",
+        },
+      ],
+      escalation: null,
+    });
+    expect(state.entries.map((e) => (e.kind === "approval_request" ? e.resolved : null))).toEqual([
+      false,
+      false,
+    ]);
+
+    // Resolving ap-1 arrives via entries_append with a status row and only ap-2 remaining in approvals.
+    state = reduceGroupRoomStream(state, {
+      kind: "entries_append",
+      roomId: "rm-eng",
+      room,
+      entries: [
+        {
+          id: "ev-settled-1",
+          roomId: "rm-eng",
+          seq: 3,
+          kind: "status",
+          sender: "gateway",
+          text: "Approval resolved",
+          createdAt: "2026-12-13T08:00:03Z",
+        },
+      ],
+      approvals: [
+        {
+          id: "ga-2",
+          kind: "group_approval",
+          connectionId: "zotDebian",
+          roomId: "rm-eng",
+          roomName: "eng-delivery",
+          approvalId: "ap-2",
+          memberId: "member-2",
+          memberProfile: "pr-bot",
+          taskId: "t-2",
+          executionGeneration: 1,
+          commandOrDetail: "npm publish",
+          createdAt: "2026-12-13T08:00:02Z",
+        },
+      ],
+      escalation: null,
+    });
+    expect(state.entries[0]).toMatchObject({ kind: "approval_request", approvalId: "ap-1", resolved: true });
+    expect(state.entries[1]).toMatchObject({ kind: "approval_request", approvalId: "ap-2", resolved: false });
+
+    // Resolving ap-2 via empty-entries attention_sync reconciles ap-2 to resolved: true as well.
+    state = reduceGroupRoomStream(state, {
+      kind: "entries_append",
+      roomId: "rm-eng",
+      room,
+      entries: [],
+      approvals: [],
+      escalation: null,
+    });
+    expect(state.entries[0]).toMatchObject({ kind: "approval_request", approvalId: "ap-1", resolved: true });
+    expect(state.entries[1]).toMatchObject({ kind: "approval_request", approvalId: "ap-2", resolved: true });
+  });
+
+  it("computes single-shot stream auto-retry keys on reconnect without looping and allows fresh contract re-subscription", () => {
+    // Does not retry while Hermes is disconnected/connecting or stream is live.
+    expect(
+      getStreamAutoRetryKey({
+        enabled: true,
+        targetKey: "poteto\0s1",
+        streamStatus: "error",
+        connectionStatus: { kind: "connecting", attempt: 1 },
+        lastAutoRetryKey: null,
+      }),
+    ).toBeNull();
+    expect(
+      getStreamAutoRetryKey({
+        enabled: true,
+        targetKey: "poteto\0s1",
+        streamStatus: "live",
+        connectionStatus: { kind: "connected", connectedAt: "2026-12-13T08:00:00Z" },
+        lastAutoRetryKey: null,
+      }),
+    ).toBeNull();
+
+    // Auto-retries once when Hermes becomes connected while stream is errored.
+    const firstKey = getStreamAutoRetryKey({
+      enabled: true,
+      targetKey: "poteto\u0000s1",
+      streamStatus: "error",
+      connectionStatus: { kind: "connected", connectedAt: "2026-12-13T08:00:00Z" },
+      lastAutoRetryKey: null,
+    });
+    expect(firstKey).toBe("poteto\u0000s1\u00002026-12-13T08:00:00Z");
+
+    // Does not loop for the same connectedAt epoch.
+    expect(
+      getStreamAutoRetryKey({
+        enabled: true,
+        targetKey: "poteto\u0000s1",
+        streamStatus: "error",
+        connectionStatus: { kind: "connected", connectedAt: "2026-12-13T08:00:00Z" },
+        lastAutoRetryKey: firstKey,
+      }),
+    ).toBeNull();
+
+    // Retries once more after a subsequent reconnect with a new connectedAt timestamp.
+    const secondKey = getStreamAutoRetryKey({
+      enabled: true,
+      targetKey: "poteto\u0000s1",
+      streamStatus: "error",
+      connectionStatus: { kind: "connected", connectedAt: "2026-12-13T08:05:00Z" },
+      lastAutoRetryKey: firstKey,
+    });
+    expect(secondKey).toBe("poteto\u0000s1\u00002026-12-13T08:05:00Z");
+
+    // Cloned subscription contract used by retry() validates identically via subscribePluginRpc.
+    const retriedContract = defineSubscription({
+      name: SUB_BOT_SESSION.name,
+      input: SUB_BOT_SESSION.input,
+      event: SUB_BOT_SESSION.event,
+    });
+    expect(retriedContract).not.toBe(SUB_BOT_SESSION);
+    let subscribeCalls = 0;
+    const handle = subscribePluginRpc(
+      retriedContract,
+      () => {
+        subscribeCalls += 1;
+        return Object.assign(() => undefined, {
+          ready: Promise.resolve(),
+          release: async () => undefined,
+        });
+      },
+      { profile: "poteto", sessionId: "s1" },
+      () => undefined,
+    );
+    expect(subscribeCalls).toBe(1);
+    handle();
   });
 });
 

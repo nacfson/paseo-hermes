@@ -12,8 +12,8 @@ import {
   SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { useEffect, useState } from "react";
+import { StyleSheet, View } from "react-native";
 import { RELAY_SETTINGS, RPC_RECONNECT_HERMES } from "../../shared/contracts.js";
 import type { PluginSettingsValues } from "../../shared/types.js";
 import { useRelaySnapshot } from "../hooks/useRelayState.js";
@@ -36,7 +36,7 @@ const TRANSPORT_OPTIONS: ReadonlyArray<{
 ];
 
 /** Plugin settings screen editing `RELAY_SETTINGS` and triggering `RPC_RECONNECT_HERMES`. */
-export function SettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
+export function SettingsScreen({ host, layout }: PluginSurfaceProps) {
   const toast = useToast();
   const settings = useSettings(RELAY_SETTINGS);
   const { snapshot, refresh } = useRelaySnapshot(host.id);
@@ -46,10 +46,26 @@ export function SettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
     readonly revision: string;
     readonly values: PluginSettingsValues;
   } | null>(null);
+  const [resetCounter, setResetCounter] = useState(0);
+  const [pendingFailureKind, setPendingFailureKind] = useState<
+    "save" | "reset" | null
+  >(null);
   const [reconnecting, setReconnecting] = useState(false);
   const [reconnectError, setReconnectError] = useState<string | null>(null);
 
   const connectionInfo = describeConnectionStatus(snapshot?.connection);
+
+  useEffect(() => {
+    if (!pendingFailureKind || settings.saving) {
+      return;
+    }
+    const fallback =
+      pendingFailureKind === "save"
+        ? "Failed to save Hermes Relay settings"
+        : "Failed to reset Hermes Relay settings";
+    toast.error(settings.saveError ?? fallback);
+    setPendingFailureKind(null);
+  }, [pendingFailureKind, settings.saving, settings.saveError, toast]);
 
   async function handleReconnect() {
     if (reconnecting) {
@@ -118,7 +134,18 @@ export function SettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
                 error={settings.error}
                 actionLabel="Reset to Defaults"
                 disabled={settings.saving}
-                onPress={() => void settings.reset()}
+                onPress={() => {
+                  setPendingFailureKind(null);
+                  void settings.reset().then((ok) => {
+                    if (ok) {
+                      setDraftState(null);
+                      setResetCounter((count) => count + 1);
+                      toast.show("Settings restored to defaults", { variant: "info" });
+                    } else {
+                      setPendingFailureKind("reset");
+                    }
+                  });
+                }}
               />
               <SettingsAction
                 label="Reload from daemon"
@@ -153,12 +180,13 @@ export function SettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
           if (!validation.ok || settings.saving) {
             return;
           }
+          setPendingFailureKind(null);
           const saved = await settings.save(validation.values, settings.revision);
           if (saved) {
             setDraftState(null);
             toast.show("Hermes Relay settings saved", { variant: "success" });
           } else {
-            toast.error(settings.saveError ?? "Failed to save Hermes Relay settings");
+            setPendingFailureKind("save");
           }
         };
 
@@ -166,10 +194,14 @@ export function SettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
           if (settings.saving) {
             return;
           }
+          setPendingFailureKind(null);
           const ok = await settings.reset();
           if (ok) {
             setDraftState(null);
+            setResetCounter((count) => count + 1);
             toast.show("Settings restored to defaults", { variant: "info" });
+          } else {
+            setPendingFailureKind("reset");
           }
         };
 
@@ -186,7 +218,7 @@ export function SettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
                   onValueChange={(transportMode) => updateDraft({ transportMode })}
                 />
                 <SettingsInput
-                  key={`sshHost:${settings.revision}`}
+                  key={`sshHost:${settings.revision}:${resetCounter}`}
                   label="SSH Host"
                   hint="SSH host alias running the shared Hermes gateway."
                   initialValue={currentValues.sshHost}
@@ -196,7 +228,7 @@ export function SettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
                   onChangeText={(sshHost) => updateDraft({ sshHost })}
                 />
                 <SettingsInput
-                  key={`sshCommand:${settings.revision}`}
+                  key={`sshCommand:${settings.revision}:${resetCounter}`}
                   label="SSH Command Override"
                   hint="Optional custom ssh executable or wrapper."
                   initialValue={currentValues.sshCommand}
@@ -205,7 +237,7 @@ export function SettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
                   onChangeText={(sshCommand) => updateDraft({ sshCommand })}
                 />
                 <SettingsInput
-                  key={`hermesCommand:${settings.revision}`}
+                  key={`hermesCommand:${settings.revision}:${resetCounter}`}
                   label="Hermes Command Override"
                   hint="Optional custom hermes binary path on the target host."
                   initialValue={currentValues.hermesCommand}
@@ -219,7 +251,7 @@ export function SettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
             <SettingsSection title="Worker Linking & Sync">
               <SettingsCard>
                 <SettingsInput
-                  key={`defaultOwnerBot:${settings.revision}`}
+                  key={`defaultOwnerBot:${settings.revision}:${resetCounter}`}
                   label="Default Owner Bot"
                   hint="Fallback Hermes bot profile for Paseo agents without a bot label."
                   initialValue={currentValues.defaultOwnerBot}
@@ -233,7 +265,7 @@ export function SettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
                   onChangeText={(defaultOwnerBot) => updateDraft({ defaultOwnerBot })}
                 />
                 <SettingsInput
-                  key={`botLabelKey:${settings.revision}`}
+                  key={`botLabelKey:${settings.revision}:${resetCounter}`}
                   label="Bot Label Key"
                   hint="Paseo agent label key checked before falling back to the default owner."
                   initialValue={currentValues.botLabelKey}
@@ -300,11 +332,6 @@ export function SettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
             onPress={() => void handleReconnect()}
           />
         </SettingsCard>
-        {snapshot?.connection.kind === "error" ? (
-          <Text style={[styles.statusWarningText, { color: theme.colors.statusDanger }]}>
-            {snapshot.connection.message}
-          </Text>
-        ) : null}
       </SettingsSection>
 
       {renderSettingsBody()}
@@ -315,10 +342,5 @@ export function SettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
 const styles = StyleSheet.create({
   container: {
     gap: 18,
-  },
-  statusWarningText: {
-    fontSize: 12,
-    lineHeight: 17,
-    paddingHorizontal: 4,
   },
 });

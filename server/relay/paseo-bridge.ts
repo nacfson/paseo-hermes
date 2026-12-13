@@ -76,7 +76,8 @@ const RawUpdatedInputAnswersSchema = z.looseObject({
   answers: z.record(z.string(), z.unknown()).optional(),
 });
 
-const NON_ALLOW_ONCE_RE = /(?:always|session|forever|remember|implement|\ball\b)/i;
+const NON_ALLOW_ONCE_RE =
+  /(?:always|session|forever|remember|implement|(?:^|[^a-z0-9])all(?:$|[^a-z0-9]))/i;
 const FORBIDDEN_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function nonEmpty(value: unknown): string | undefined {
@@ -274,6 +275,7 @@ export class PaseoRelayBridge {
 
   private readonly pendingRequests = new Map<string, StoredPendingRequest>();
   private readonly inFlightResolutions = new Set<string>();
+  private readonly pendingAfterKeys = new Set<string>();
   private readonly deferredAfterEvents = new Map<string, AgentPermissionResponse>();
   private readonly turnWaitersByAgent = new Map<string, Set<TurnWaiter>>();
   private readonly agentEpoch = new Map<string, number>();
@@ -314,19 +316,22 @@ export class PaseoRelayBridge {
       this.server.addHook("agent.turn.before", async (payload, context) => {
         this.attachPaseoApi(context.paseo);
         void this.ensureHydratedIfIdle(context.paseo);
-        this.notifyTurnStarted(payload.agent.id);
+        this.notifyTurnActivity(payload.agent.id);
         if (payload.agent.background) {
           return;
         }
+        this.bumpAgentEpoch(payload.agent.id);
         await this.refreshAndUpsertWorker(context.paseo, payload.agent, "running");
       }),
 
       this.server.addHook("agent.turn.after", async (payload, context) => {
         this.attachPaseoApi(context.paseo);
         void this.ensureHydratedIfIdle(context.paseo);
+        this.notifyTurnActivity(payload.agent.id);
         if (payload.agent.background) {
           return;
         }
+        this.bumpAgentEpoch(payload.agent.id);
         const fallbackStatus = payload.outcome.kind === "failed" ? "error" : "idle";
         await this.refreshAndUpsertWorker(context.paseo, payload.agent, fallbackStatus);
       }),
@@ -365,6 +370,19 @@ export class PaseoRelayBridge {
         );
       }),
 
+      this.server.addHook("agent.close.after", async (payload, context) => {
+        this.attachPaseoApi(context.paseo);
+        void this.ensureHydratedIfIdle(context.paseo);
+        this.bumpAgentEpoch(payload.agent.id);
+        this.clearPendingForAgent(payload.agent.id);
+        this.resolveTurnWaiters(payload.agent.id, false);
+        if (payload.agent.background) {
+          return;
+        }
+        this.coordinator.clearWorkerPermissions(payload.agent.id);
+        await this.refreshAndUpsertWorker(context.paseo, payload.agent, "closed", "closed");
+      }),
+
       this.server.addHook("agent.archive.after", async (payload, context) => {
         this.attachPaseoApi(context.paseo);
         void this.ensureHydratedIfIdle(context.paseo);
@@ -389,6 +407,7 @@ export class PaseoRelayBridge {
       }
       this.pendingRequests.clear();
       this.inFlightResolutions.clear();
+      this.pendingAfterKeys.clear();
       this.deferredAfterEvents.clear();
       for (const unsubscribe of unsubscribers) {
         unsubscribe();
@@ -446,7 +465,7 @@ export class PaseoRelayBridge {
     paseoOverride?: PaseoApi,
   ): Promise<{ synced: boolean }> {
     const paseo = this.requirePaseoApi(paseoOverride);
-    await this.ensureHydratedIfIdle(paseo);
+    await this.ensureHydrated(paseo).catch(() => undefined);
     await this.ensureWorkerInCoordinator(paseo, input.agentId);
 
     const key = paseoRequestKey(input.agentId, input.requestId);
@@ -497,13 +516,13 @@ export class PaseoRelayBridge {
     return { synced };
   }
 
-  /** Answers a Paseo `ask_question` prompt with `updatedInput` and falls back to `deny` + `sendPrompt` if no turn starts. */
+  /** Answers a Paseo `ask_question` prompt with `updatedInput` and falls back to `deny` + `sendPrompt` only if the worker stalls. */
   async answerQuestion(
     input: AnswerQuestionInput,
     paseoOverride?: PaseoApi,
   ): Promise<{ synced: boolean }> {
     const paseo = this.requirePaseoApi(paseoOverride);
-    await this.ensureHydratedIfIdle(paseo);
+    await this.ensureHydrated(paseo).catch(() => undefined);
     await this.ensureWorkerInCoordinator(paseo, input.agentId);
 
     const key = paseoRequestKey(input.agentId, input.requestId);
@@ -516,7 +535,7 @@ export class PaseoRelayBridge {
     const agentHandle = paseo.agents.ref(input.agentId);
 
     this.inFlightResolutions.add(key);
-    const turnWait = this.waitForNextTurnStart(input.agentId, this.turnStartGraceMs);
+    const turnWait = this.waitForNextTurnActivity(input.agentId, this.turnStartGraceMs);
     let allowThrew = false;
     let completed = false;
 
@@ -533,15 +552,23 @@ export class PaseoRelayBridge {
         allowThrew = true;
       }
 
-      let turnStarted = false;
+      let turnActivityObserved = false;
       if (!allowThrew) {
-        turnStarted = await turnWait.promise;
+        turnActivityObserved = await turnWait.promise;
       } else {
         turnWait.cancel();
         await turnWait.promise;
       }
 
-      if (!turnStarted && !this.isStopped()) {
+      let shouldFallback = allowThrew;
+      if (!shouldFallback && !turnActivityObserved && !this.isStopped()) {
+        shouldFallback = await this.shouldFallbackAfterQuestionGrace(
+          agentHandle,
+          input.requestId,
+        );
+      }
+
+      if (shouldFallback && !this.isStopped()) {
         await agentHandle
           .respondToPermission({
             requestId: input.requestId,
@@ -670,15 +697,23 @@ export class PaseoRelayBridge {
       return;
     }
 
-    await this.ensureHydratedIfIdle(paseo);
-    await this.ensureWorkerInCoordinator(paseo ?? this.paseoApi, agentId, hookAgent, "running");
+    this.pendingAfterKeys.add(key);
+    try {
+      await this.ensureHydrated(paseo).catch(() => undefined);
+      if (this.isStopped()) {
+        return;
+      }
+      await this.ensureWorkerInCoordinator(paseo ?? this.paseoApi, agentId, hookAgent, "running");
 
-    const stored = this.pendingRequests.get(key);
-    this.pendingRequests.delete(key);
+      const stored = this.pendingRequests.get(key);
+      this.pendingRequests.delete(key);
 
-    const summary = summarizePaseoResolution(stored?.request, resolution);
-    const isAllowOnce = isAllowOnceResolution(stored?.request, resolution);
-    await this.safeRecordResolved(agentId, requestId, summary, isAllowOnce);
+      const summary = summarizePaseoResolution(stored?.request, resolution);
+      const isAllowOnce = isAllowOnceResolution(stored?.request, resolution);
+      await this.safeRecordResolved(agentId, requestId, summary, isAllowOnce);
+    } finally {
+      this.pendingAfterKeys.delete(key);
+    }
   }
 
   private async safeRecordResolved(
@@ -699,8 +734,32 @@ export class PaseoRelayBridge {
     }
   }
 
-  private notifyTurnStarted(agentId: string): void {
+  private notifyTurnActivity(agentId: string): void {
     this.resolveTurnWaiters(agentId, true);
+  }
+
+  private async shouldFallbackAfterQuestionGrace(
+    agentHandle: ReturnType<PaseoApi["agents"]["ref"]>,
+    requestId: string,
+  ): Promise<boolean> {
+    if (typeof agentHandle.refresh !== "function") {
+      return true;
+    }
+    try {
+      const refreshed = await agentHandle.refresh();
+      if (!refreshed) {
+        return true;
+      }
+      const stillPending = refreshed.agent.pendingPermissions.some(
+        (item) => item.id === requestId,
+      );
+      if (stillPending) {
+        return true;
+      }
+      return refreshed.agent.status !== "running";
+    } catch {
+      return true;
+    }
   }
 
   private resolveTurnWaiters(agentId: string, started: boolean): void {
@@ -714,7 +773,7 @@ export class PaseoRelayBridge {
     }
   }
 
-  private waitForNextTurnStart(
+  private waitForNextTurnActivity(
     agentId: string,
     timeoutMs: number,
   ): { promise: Promise<boolean>; cancel: () => void } {
@@ -849,6 +908,9 @@ export class PaseoRelayBridge {
             continue;
           }
           this.pendingRequests.set(key, { request, workspaceId });
+          if (this.pendingAfterKeys.has(key)) {
+            continue;
+          }
           this.coordinator.recordPaseoPermissionRequest(
             agent.id,
             workspaceId,
@@ -909,6 +971,7 @@ export class PaseoRelayBridge {
     paseo: PaseoApi,
     agentOrHook: PluginHookAgent | string,
     fallbackStatus: PaseoAgent["status"],
+    statusOverride?: PaseoAgent["status"],
   ): Promise<void> {
     const hookAgent = typeof agentOrHook === "string" ? undefined : agentOrHook;
     const agentId = hookAgent?.id ?? (typeof agentOrHook === "string" ? agentOrHook : "");
@@ -963,7 +1026,7 @@ export class PaseoRelayBridge {
         title: refreshedAgent?.title ?? hookAgent?.title ?? null,
         branch: resolveBranch(workspace, project),
         model: refreshedAgent?.model ?? null,
-        status: refreshedAgent?.status ?? fallbackStatus,
+        status: statusOverride ?? refreshedAgent?.status ?? fallbackStatus,
         diffStat: toDiffStat(workspace?.diffStat),
       },
       refreshedAgent?.labels ?? {},

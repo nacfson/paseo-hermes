@@ -5,6 +5,7 @@ import {
   defaultSpawnProcess,
   resolveCommandOverride,
   terminateChildProcess,
+  validateSshHost,
   type ChildTerminationMonitor,
   type SpawnedChildProcess,
   type SpawnProcessFn,
@@ -192,9 +193,10 @@ export class SshPortTunnel {
     remotePort: number,
     remoteHost?: string,
   ): Promise<{ localPort: number }> {
-    if (!this.sshHost) {
-      throw new SshTunnelError("invalid_config", "sshHost must be non-empty");
-    }
+    validateSshHost(
+      this.sshHost,
+      (message) => new SshTunnelError("invalid_config", message),
+    );
     if (!Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
       throw new SshTunnelError(
         "invalid_config",
@@ -283,6 +285,8 @@ export class SshPortTunnel {
       const args = [
         "-N",
         "-T",
+        "-o",
+        "BatchMode=yes",
         "-o",
         "ExitOnForwardFailure=yes",
         "-o",

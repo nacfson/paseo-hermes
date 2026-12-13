@@ -258,7 +258,11 @@ export function BotChatScreen({
     manualSelection,
   });
 
-  const stream = useBotSessionStream(selection.profile, selection.activeSessionId);
+  const stream = useBotSessionStream(
+    selection.profile,
+    selection.activeSessionId,
+    snapshot?.connection,
+  );
   const linkedWorkers =
     snapshot && selection.profile
       ? filterWorkersForScope(snapshot, { kind: "bot", profile: selection.profile })
@@ -484,7 +488,11 @@ export function BotChatScreen({
           ) : null}
 
           {stream.error ? (
-            <ErrorBanner message={stream.error} theme={theme} />
+            <ErrorBanner
+              message={stream.error}
+              theme={theme}
+              onRetry={stream.retry}
+            />
           ) : null}
 
           {selection.bot && !selection.bot.served ? (

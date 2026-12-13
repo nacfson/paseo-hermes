@@ -172,7 +172,7 @@ export function HermesSidebarRows({
           onPress={() =>
             openScreen({
               screenId: "group-chat",
-              params: { roomId: group.roomId },
+              params: { roomId: group.roomId, roomName: group.name },
             })
           }
           trailing={renderGroupTrailing(group, theme)}

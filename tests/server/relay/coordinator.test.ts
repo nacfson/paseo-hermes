@@ -917,4 +917,104 @@ describe("RelayCoordinator", () => {
     expect(await coordinator.recordPaseoPermissionResolved("a1", "req-1", "One replay")).toBe(true);
     expect(notifyBotCanonicalChat).toHaveBeenCalledTimes(4);
   });
+
+  it("handles nullish question fields, caps huge JSON previews, guards against resurrecting synced requests, and clears worker permissions", async () => {
+    const mappedQuestion = mapPaseoPermissionToNeedsYou({
+      agentId: "a1",
+      workspaceId: "w1",
+      botProfile: "poteto",
+      request: {
+        id: "req-nullish-q",
+        provider: "antigravity",
+        name: "ask_question",
+        kind: "question",
+        input: {
+          questions: [
+            {
+              question: "Nullable fields?",
+              options: [{ label: "Yes", description: null }],
+              multiSelect: null,
+            },
+            {
+              question: "Null options?",
+              options: null,
+              multiSelect: null,
+            },
+          ],
+        },
+      },
+      createdAt: "2026-12-13T08:00:00.000Z",
+    });
+    expect(NeedsYouItemSchema.parse(mappedQuestion)).toEqual(mappedQuestion);
+    expect(mappedQuestion).toMatchObject({
+      kind: "paseo_question",
+      questions: [
+        { question: "Nullable fields?", options: [{ label: "Yes" }], multiSelect: false },
+        { question: "Null options?", options: [], multiSelect: false },
+      ],
+    });
+
+    const hugeMapped = mapPaseoPermissionToNeedsYou({
+      agentId: "a1",
+      workspaceId: "w1",
+      botProfile: "poteto",
+      request: {
+        id: "req-huge",
+        provider: "antigravity",
+        name: "custom_tool",
+        kind: "tool",
+        input: { payload: "x".repeat(5_000) },
+      },
+      createdAt: "2026-12-13T08:00:01.000Z",
+    });
+    expect(hugeMapped.kind).toBe("paseo_permission");
+    if (hugeMapped.kind === "paseo_permission") {
+      expect(hugeMapped.commandOrDetail.length).toBeLessThanOrEqual(1_000);
+      expect(hugeMapped.commandOrDetail.endsWith("...")).toBe(true);
+    }
+
+    const coordinator = new RelayCoordinator({
+      syncNotifier: { notifyBotCanonicalChat: vi.fn(async () => undefined) },
+    });
+    coordinator.upsertWorker(
+      {
+        agentId: "a1",
+        workspaceId: "w1",
+        title: "Worker 1",
+        branch: "main",
+        model: null,
+        status: "running",
+        diffStat: null,
+      },
+      {},
+    );
+    coordinator.recordPaseoPermissionRequest("a1", "w1", {
+      id: "req-done",
+      provider: "claude",
+      name: "Bash",
+      kind: "tool",
+    });
+    await coordinator.recordPaseoPermissionResolved("a1", "req-done", "Allow");
+    expect(coordinator.getSnapshot().needsYou).toEqual([]);
+
+    // Re-recording an already synced (agentId, requestId) must be ignored.
+    coordinator.recordPaseoPermissionRequest("a1", "w1", {
+      id: "req-done",
+      provider: "claude",
+      name: "Bash",
+      kind: "tool",
+    });
+    expect(coordinator.getSnapshot().needsYou).toEqual([]);
+
+    coordinator.recordPaseoPermissionRequest("a1", "w1", {
+      id: "req-open",
+      provider: "claude",
+      name: "Bash",
+      kind: "tool",
+    });
+    expect(coordinator.getSnapshot().needsYou).toHaveLength(1);
+    coordinator.clearWorkerPermissions("a1");
+    expect(coordinator.getSnapshot().needsYou).toEqual([]);
+    expect(coordinator.getSnapshot().workers).toHaveLength(1);
+  });
 });
