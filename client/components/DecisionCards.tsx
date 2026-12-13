@@ -13,7 +13,7 @@ import {
   RPC_RESOLVE_HERMES_PROMPT,
   RPC_RESOLVE_PASEO_PERMISSION,
 } from "../../shared/contracts.js";
-import type { NeedsYouItem } from "../../shared/types.js";
+import type { BotEntry, NeedsYouItem } from "../../shared/types.js";
 import {
   buildQuestionAnswerPayload,
   canSubmitQuestionAnswers,
@@ -22,10 +22,12 @@ import {
   setQuestionCustomText,
   toggleQuestionOption,
 } from "../models/relay-view-models.js";
+import { BotAvatar } from "./BotAvatar.js";
 
 export interface DecisionCardProps {
   readonly item: NeedsYouItem;
   readonly theme: PluginTheme;
+  readonly botsByProfile?: ReadonlyMap<string, BotEntry>;
   readonly openScreen?: (input: PluginOpenScreenInput) => void;
   readonly compact?: boolean;
   readonly showNavigation?: boolean;
@@ -111,17 +113,42 @@ function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Resolves the owning bot or member profile handle for any `NeedsYouItem` variant. */
+export function resolveDecisionOwnerProfile(item: NeedsYouItem): string {
+  switch (item.kind) {
+    case "paseo_permission":
+    case "paseo_question":
+    case "paseo_plan":
+      return item.botProfile;
+    case "hermes_prompt":
+      return item.profile;
+    case "group_approval":
+      return item.memberProfile;
+    case "group_escalation":
+      return item.sender;
+    default: {
+      const _exhaustive: never = item;
+      return _exhaustive;
+    }
+  }
+}
+
 function CardHeader({
   badgeLabel,
   badgeColor,
   title,
+  ownerProfile,
+  ownerBot,
   theme,
 }: {
   readonly badgeLabel: string;
   readonly badgeColor: string;
   readonly title: string;
+  readonly ownerProfile: string;
+  readonly ownerBot: BotEntry | undefined;
   readonly theme: PluginTheme;
 }) {
+  const trimmedOwner = ownerProfile.trim();
   return (
     <View style={styles.headerRow}>
       <View
@@ -130,6 +157,15 @@ function CardHeader({
           { backgroundColor: theme.colors.surface2, borderColor: badgeColor },
         ]}
       >
+        {trimmedOwner.length > 0 ? (
+          <BotAvatar
+            profile={trimmedOwner}
+            title={ownerBot?.title ?? trimmedOwner}
+            avatarDataUrl={ownerBot?.avatarDataUrl ?? null}
+            size={18}
+            theme={theme}
+          />
+        ) : null}
         <Text style={[styles.kindBadgeText, { color: badgeColor }]}>{badgeLabel}</Text>
       </View>
       <Text
@@ -202,6 +238,7 @@ function ActionButton({
 export function DecisionCard({
   item,
   theme,
+  botsByProfile,
   openScreen,
   compact = false,
   showNavigation = true,
@@ -270,6 +307,22 @@ export function DecisionCard({
     );
   }
 
+  const ownerProfile = resolveDecisionOwnerProfile(item);
+  const ownerBot = ownerProfile ? botsByProfile?.get(ownerProfile) : undefined;
+
+  function renderHeader(badgeLabel: string, badgeColor: string, title: string) {
+    return (
+      <CardHeader
+        badgeLabel={badgeLabel}
+        badgeColor={badgeColor}
+        title={title}
+        ownerProfile={ownerProfile}
+        ownerBot={ownerBot}
+        theme={theme}
+      />
+    );
+  }
+
   function renderBody() {
     switch (item.kind) {
       case "paseo_permission": {
@@ -278,12 +331,11 @@ export function DecisionCard({
 
         return (
           <View style={styles.sectionGap}>
-            <CardHeader
-              badgeLabel={`@${item.botProfile} · Permission`}
-              badgeColor={theme.colors.statusWarning}
-              title={item.title}
-              theme={theme}
-            />
+            {renderHeader(
+              `@${item.botProfile} · Permission`,
+              theme.colors.statusWarning,
+              item.title,
+            )}
             <View
               style={[
                 styles.codeBox,
@@ -335,12 +387,11 @@ export function DecisionCard({
 
         return (
           <View style={styles.sectionGap}>
-            <CardHeader
-              badgeLabel={`@${item.botProfile} · Question`}
-              badgeColor={theme.colors.statusWarning}
-              title={item.title}
-              theme={theme}
-            />
+            {renderHeader(
+              `@${item.botProfile} · Question`,
+              theme.colors.statusWarning,
+              item.title,
+            )}
             {item.questions.map((question, qIndex) => {
               const draft = questionDrafts[qIndex] ?? {
                 selectedOptions: [],
@@ -477,12 +528,11 @@ export function DecisionCard({
 
         return (
           <View style={styles.sectionGap}>
-            <CardHeader
-              badgeLabel={`@${item.botProfile} · Plan`}
-              badgeColor={theme.colors.accent}
-              title={item.title}
-              theme={theme}
-            />
+            {renderHeader(
+              `@${item.botProfile} · Plan`,
+              theme.colors.accent,
+              item.title,
+            )}
             {item.planMarkdown.trim().length > 0 ? (
               <View
                 style={[
@@ -551,12 +601,11 @@ export function DecisionCard({
 
           return (
             <View style={styles.sectionGap}>
-              <CardHeader
-                badgeLabel={`@${item.profile} · Hermes Approval`}
-                badgeColor={theme.colors.statusWarning}
-                title={item.summary}
-                theme={theme}
-              />
+              {renderHeader(
+                `@${item.profile} · Hermes Approval`,
+                theme.colors.statusWarning,
+                item.summary,
+              )}
               <View style={styles.actionsRow}>
                 {choices.map((choice, index) => (
                   <ActionButton
@@ -600,12 +649,11 @@ export function DecisionCard({
         const trimmedClarify = clarifyText.trim();
         return (
           <View style={styles.sectionGap}>
-            <CardHeader
-              badgeLabel={`@${item.profile} · Clarify`}
-              badgeColor={theme.colors.statusWarning}
-              title={item.summary}
-              theme={theme}
-            />
+            {renderHeader(
+              `@${item.profile} · Clarify`,
+              theme.colors.statusWarning,
+              item.summary,
+            )}
             {item.choices && item.choices.length > 0 ? (
               <View style={styles.actionsRow}>
                 {item.choices.map((choice, index) => (
@@ -680,12 +728,11 @@ export function DecisionCard({
       case "group_approval": {
         return (
           <View style={styles.sectionGap}>
-            <CardHeader
-              badgeLabel={`#${item.roomName} · @${item.memberProfile}`}
-              badgeColor={theme.colors.statusWarning}
-              title="Room approval requested"
-              theme={theme}
-            />
+            {renderHeader(
+              `#${item.roomName} · @${item.memberProfile}`,
+              theme.colors.statusWarning,
+              "Room approval requested",
+            )}
             <View
               style={[
                 styles.codeBox,
@@ -734,12 +781,11 @@ export function DecisionCard({
       case "group_escalation": {
         return (
           <View style={styles.sectionGap}>
-            <CardHeader
-              badgeLabel={`#${item.roomName} · @${item.sender}`}
-              badgeColor={theme.colors.statusDanger}
-              title="Mentioned @user"
-              theme={theme}
-            />
+            {renderHeader(
+              `#${item.roomName} · @${item.sender}`,
+              theme.colors.statusDanger,
+              "Mentioned @user",
+            )}
             <Text style={[styles.summaryText, { color: theme.colors.foreground }]}>
               {item.summary}
             </Text>
@@ -812,6 +858,9 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   kindBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
     borderWidth: 1,
     borderRadius: 6,
     paddingHorizontal: 7,

@@ -1,7 +1,10 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import type { PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { SidebarRow, SidebarSeparator } from "@getpaseo/plugin/client/ui";
-import { StyleSheet, Text, View } from "react-native";
+import type {
+  PluginOpenScreenInput,
+  PluginSidebarItemProps,
+} from "@getpaseo/plugin/client";
+import { Icon, SidebarRow, SidebarSeparator } from "@getpaseo/plugin/client/ui";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { ConnectionStatus } from "../../shared/types.js";
 import { useRelaySnapshot } from "../hooks/useRelayState.js";
 import {
@@ -14,6 +17,12 @@ import {
   type SidebarNeedsYouItem,
   type SidebarRowModel,
 } from "../models/relay-view-models.js";
+import { uiPrefsStore, useUiPrefs } from "../models/ui-prefs-store.js";
+import {
+  buildBotsByProfileMap,
+  getBotIconComponent,
+  getGroupIconComponent,
+} from "./BotAvatar.js";
 
 function renderCountBadge(
   count: number,
@@ -117,7 +126,39 @@ function renderBotTrailing(bot: SidebarBotItem, theme: PluginTheme) {
   return undefined;
 }
 
-function renderFallbackTrailing(
+export interface HermesChatsSummary {
+  readonly iconBot: SidebarBotItem | null;
+  readonly targetScreen: PluginOpenScreenInput;
+  readonly collapsedWaitingCount: number;
+  readonly fallback: SidebarConnectionFallback | null;
+}
+
+/** Resolves the collapsible Hermes Chats header row target, icon bot, collapsed badge count, and fallback state. */
+export function resolveHermesChatsSummary(
+  model: SidebarModel,
+  paseoSidebarExpanded: boolean,
+): HermesChatsSummary {
+  const fallback = getSidebarConnectionFallback(model);
+  const primaryServed = model.servedBots[0] ?? null;
+  const primaryBot = primaryServed ?? model.bots[0] ?? null;
+  const iconBot = primaryServed?.avatarDataUrl?.trim() ? primaryServed : null;
+  const targetScreen: PluginOpenScreenInput = primaryBot
+    ? { screenId: "bot-chat", params: { profile: primaryBot.profile } }
+    : { screenId: "needs-you", params: {} };
+  const collapsedWaitingCount = paseoSidebarExpanded
+    ? 0
+    : model.groups.reduce((sum, group) => sum + group.waitingCount, 0) +
+      model.servedBots.reduce((sum, bot) => sum + bot.waitingCount, 0);
+
+  return {
+    iconBot,
+    targetScreen,
+    collapsedWaitingCount,
+    fallback,
+  };
+}
+
+function renderFallbackStatus(
   fallback: SidebarConnectionFallback,
   theme: PluginTheme,
 ) {
@@ -128,16 +169,37 @@ function renderFallbackTrailing(
         ? theme.colors.statusWarning
         : null;
   return (
-    <View style={styles.trailingCluster}>
+    <>
       {dotColor ? renderStatusDot(dotColor) : null}
       <Text style={[styles.offlineLabel, { color: theme.colors.foregroundMuted }]}>
         {fallback.statusText}
       </Text>
-    </View>
+    </>
   );
 }
 
-/** Pinned sidebar header contribution rendering Needs You, Hermes groups, and served/unserved bots. */
+function renderExpandChevron(expanded: boolean, theme: PluginTheme) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={
+        expanded ? "Collapse Hermes chats" : "Expand Hermes chats"
+      }
+      accessibilityState={{ expanded }}
+      hitSlop={6}
+      onPress={() => uiPrefsStore.togglePaseoSidebar()}
+      style={styles.chevronButton}
+    >
+      <Icon
+        name={expanded ? "ChevronDown" : "ChevronRight"}
+        size={14}
+        color={theme.colors.foregroundMuted}
+      />
+    </Pressable>
+  );
+}
+
+/** Pinned sidebar header contribution rendering Needs You, collapsible Hermes Chats, groups, and bots. */
 export function HermesSidebarRows({
   host,
   theme,
@@ -145,6 +207,7 @@ export function HermesSidebarRows({
   openScreen,
 }: PluginSidebarItemProps) {
   const { snapshot, error } = useRelaySnapshot(host.id);
+  const { paseoSidebarExpanded } = useUiPrefs();
 
   if (!snapshot) {
     return (
@@ -166,9 +229,9 @@ export function HermesSidebarRows({
           }
         />
         <SidebarRow
-          id="hermes-status"
+          id="hermes-chats"
           icon="Bot"
-          label="Hermes Bots"
+          label="Hermes Chats"
           active={false}
           onPress={() => openScreen({ screenId: "needs-you", params: {} })}
           trailing={
@@ -179,6 +242,7 @@ export function HermesSidebarRows({
               <Text style={[styles.offlineLabel, { color: theme.colors.foregroundMuted }]}>
                 {error ? "offline" : "connecting"}
               </Text>
+              {renderExpandChevron(paseoSidebarExpanded, theme)}
             </View>
           }
         />
@@ -187,7 +251,52 @@ export function HermesSidebarRows({
   }
 
   const model = buildSidebarModel(snapshot);
-  const fallback = getSidebarConnectionFallback(model);
+  const summary = resolveHermesChatsSummary(model, paseoSidebarExpanded);
+  const botsByProfile = buildBotsByProfileMap(snapshot.bots);
+  const iconColors = {
+    surfaceColor: theme.colors.surface2,
+    borderColor: theme.colors.border,
+    foregroundColor: theme.colors.foreground,
+    accentColor: theme.colors.accent,
+  };
+  const hermesChatsIcon = summary.iconBot
+    ? getBotIconComponent({
+        profile: summary.iconBot.profile,
+        title: summary.iconBot.title,
+        avatarDataUrl: summary.iconBot.avatarDataUrl,
+        ...iconColors,
+      })
+    : "Bot";
+  const isChatScreenActive =
+    currentScreen?.screenId === "bot-chat" ||
+    currentScreen?.screenId === "group-chat";
+
+  function renderBotRow(bot: SidebarBotItem) {
+    return (
+      <SidebarRow
+        key={`bot:${bot.profile}`}
+        id={`bot-${bot.profile}`}
+        icon={getBotIconComponent({
+          profile: bot.profile,
+          title: bot.title,
+          avatarDataUrl: bot.avatarDataUrl,
+          ...iconColors,
+        })}
+        label={bot.title}
+        active={
+          currentScreen?.screenId === "bot-chat" &&
+          currentScreen.params.profile === bot.profile
+        }
+        onPress={() =>
+          openScreen({
+            screenId: "bot-chat",
+            params: { profile: bot.profile },
+          })
+        }
+        trailing={renderBotTrailing(bot, theme)}
+      />
+    );
+  }
 
   return (
     <View>
@@ -200,78 +309,60 @@ export function HermesSidebarRows({
         trailing={renderNeedsYouTrailing(model, theme)}
       />
 
-      {fallback ? (
-        <SidebarRow
-          id="hermes-status"
-          icon="Bot"
-          label={fallback.label}
-          active={false}
-          onPress={() => openScreen({ screenId: "needs-you", params: {} })}
-          trailing={renderFallbackTrailing(fallback, theme)}
-        />
+      <SidebarRow
+        id="hermes-chats"
+        icon={hermesChatsIcon}
+        label="Hermes Chats"
+        active={!paseoSidebarExpanded && isChatScreenActive}
+        onPress={() => openScreen(summary.targetScreen)}
+        trailing={
+          <View style={styles.trailingCluster}>
+            {summary.fallback
+              ? renderFallbackStatus(summary.fallback, theme)
+              : summary.collapsedWaitingCount > 0
+                ? renderCountBadge(summary.collapsedWaitingCount, "warning", theme)
+                : null}
+            {renderExpandChevron(paseoSidebarExpanded, theme)}
+          </View>
+        }
+      />
+
+      {paseoSidebarExpanded ? (
+        <>
+          {model.groups.length > 0 ? <SidebarSeparator /> : null}
+          {model.groups.map((group) => (
+            <SidebarRow
+              key={`group:${group.roomId}`}
+              id={`group-${group.roomId}`}
+              icon={getGroupIconComponent({
+                members: group.members,
+                botsByProfile,
+                ...iconColors,
+              })}
+              label={group.label}
+              active={
+                currentScreen?.screenId === "group-chat" &&
+                currentScreen.params.roomId === group.roomId
+              }
+              onPress={() =>
+                openScreen({
+                  screenId: "group-chat",
+                  params: { roomId: group.roomId, roomName: group.name },
+                })
+              }
+              trailing={renderGroupTrailing(group, theme)}
+            />
+          ))}
+
+          {model.bots.length > 0 ? <SidebarSeparator /> : null}
+          {model.servedBots.map(renderBotRow)}
+          {model.unservedBots.map((bot) => (
+            <View key={`bot:${bot.profile}`} style={styles.dimmedRow}>
+              {renderBotRow(bot)}
+            </View>
+          ))}
+        </>
       ) : null}
-
-      {model.groups.length > 0 ? <SidebarSeparator /> : null}
-      {model.groups.map((group) => (
-        <SidebarRow
-          key={`group:${group.roomId}`}
-          id={`group-${group.roomId}`}
-          icon="Users"
-          label={group.label}
-          active={
-            currentScreen?.screenId === "group-chat" &&
-            currentScreen.params.roomId === group.roomId
-          }
-          onPress={() =>
-            openScreen({
-              screenId: "group-chat",
-              params: { roomId: group.roomId, roomName: group.name },
-            })
-          }
-          trailing={renderGroupTrailing(group, theme)}
-        />
-      ))}
-
-      {model.bots.length > 0 ? <SidebarSeparator /> : null}
-      {model.servedBots.map((bot) => (
-        <SidebarRow
-          key={`bot:${bot.profile}`}
-          id={`bot-${bot.profile}`}
-          icon="Bot"
-          label={bot.title}
-          active={
-            currentScreen?.screenId === "bot-chat" &&
-            currentScreen.params.profile === bot.profile
-          }
-          onPress={() =>
-            openScreen({
-              screenId: "bot-chat",
-              params: { profile: bot.profile },
-            })
-          }
-          trailing={renderBotTrailing(bot, theme)}
-        />
-      ))}
-      {model.unservedBots.map((bot) => (
-        <View key={`bot:${bot.profile}`} style={styles.dimmedRow}>
-          <SidebarRow
-            id={`bot-${bot.profile}`}
-            icon="Bot"
-            label={bot.title}
-            active={
-              currentScreen?.screenId === "bot-chat" &&
-              currentScreen.params.profile === bot.profile
-            }
-            onPress={() =>
-              openScreen({
-                screenId: "bot-chat",
-                params: { profile: bot.profile },
-              })
-            }
-            trailing={renderBotTrailing(bot, theme)}
-          />
-        </View>
-      ))}
     </View>
   );
 }
@@ -281,6 +372,12 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+  },
+  chevronButton: {
+    padding: 2,
+    borderRadius: 4,
+    alignItems: "center",
+    justifyContent: "center",
   },
   badge: {
     minWidth: 20,
