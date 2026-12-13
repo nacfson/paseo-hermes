@@ -4,7 +4,7 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "lib": ["ES2023"],
-    "types": ["node", "react"],
+    "types": ["node"],
     "jsx": "react-jsx",
     "strict": true,
     "skipLibCheck": true,
@@ -12,5 +12,11 @@
     "esModuleInterop": true,
     "allowSyntheticDefaultImports": true
   },
-  "include": ["**/*.ts", "**/*.tsx"]
+  "include": [
+    "shared/**/*.ts",
+    "server/**/*.ts",
+    "index.server.ts",
+    "tests/shared/**/*.ts",
+    "tests/server/**/*.ts"
+  ]
 }
