@@ -34,6 +34,7 @@ export interface SidebarGroupItem {
   readonly roomId: string;
   readonly name: string;
   readonly label: string;
+  readonly members: readonly string[];
   readonly isRunning: boolean;
   readonly waitingCount: number;
   readonly unreadCount: number;
@@ -43,6 +44,7 @@ export interface SidebarGroupItem {
 export interface SidebarBotItem {
   readonly profile: string;
   readonly title: string;
+  readonly avatarDataUrl: string | null;
   readonly served: boolean;
   readonly dimmed: boolean;
   readonly canonicalSessionId: string | null;
@@ -86,6 +88,7 @@ export interface SidebarConnectionFallback {
 export interface WorkspaceOwnerBadge {
   readonly label: string;
   readonly tone: "warning" | "muted";
+  readonly ownerAvatarDataUrl: string | null;
 }
 
 export type RelayScope =
@@ -158,6 +161,7 @@ export function buildSidebarModel(snapshot: RelaySnapshot): SidebarModel {
     roomId: group.roomId,
     name: group.name,
     label: formatGroupLabel(group.name),
+    members: [...group.members],
     isRunning: group.isRunning,
     waitingCount: group.waitingCount,
     unreadCount: group.unreadCount,
@@ -169,10 +173,12 @@ export function buildSidebarModel(snapshot: RelaySnapshot): SidebarModel {
 
   for (const bot of snapshot.bots) {
     const title = bot.title.trim() || bot.profile;
+    const avatarDataUrl = bot.avatarDataUrl ?? null;
     if (bot.served) {
       servedBots.push({
         profile: bot.profile,
         title,
+        avatarDataUrl,
         served: true,
         dimmed: false,
         canonicalSessionId: bot.canonicalSessionId,
@@ -184,6 +190,7 @@ export function buildSidebarModel(snapshot: RelaySnapshot): SidebarModel {
       unservedBots.push({
         profile: bot.profile,
         title,
+        avatarDataUrl,
         served: false,
         dimmed: true,
         canonicalSessionId: null,
@@ -288,9 +295,11 @@ export function resolveWorkspaceOwnerBadge(
     }
   }
 
+  const ownerBot = snapshot.bots.find((bot) => bot.profile === primary.botProfile);
   return {
     label: primary.botProfile,
     tone: anyPending ? "warning" : "muted",
+    ownerAvatarDataUrl: ownerBot?.avatarDataUrl ?? null,
   };
 }
 

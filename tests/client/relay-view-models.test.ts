@@ -141,6 +141,7 @@ describe("buildSidebarModel", () => {
           served: true,
           isRunning: true,
           waitingCount: 1,
+          avatarDataUrl: "data:image/png;base64,cG90ZXRv",
         }),
         makeBot({
           profile: "pr-bot",
@@ -173,18 +174,22 @@ describe("buildSidebarModel", () => {
       activeTone: "warning",
     });
     expect(model.groups.map((group) => group.label)).toEqual(["#eng-delivery", "#triage"]);
+    expect(model.groups[0]?.members).toEqual(["poteto", "pr-bot"]);
     expect(model.groups[0]?.waitingCount).toBe(2);
     expect(model.servedBots.map((bot) => bot.profile)).toEqual(["poteto", "pr-bot"]);
     expect(model.servedBots[0]).toMatchObject({
       profile: "poteto",
+      avatarDataUrl: "data:image/png;base64,cG90ZXRv",
       waitingCount: 1,
       isRunning: true,
       dimmed: false,
     });
+    expect(model.servedBots[1]?.avatarDataUrl).toBeNull();
     expect(model.unservedBots).toEqual([
       {
         profile: "archive-bot",
         title: "Archive Bot",
+        avatarDataUrl: null,
         served: false,
         dimmed: true,
         canonicalSessionId: null,
@@ -269,8 +274,14 @@ describe("buildSidebarModel", () => {
 });
 
 describe("resolveWorkspaceOwnerBadge", () => {
-  it("returns warning tone when any worker in the workspace has pendingCount > 0", () => {
+  it("returns warning tone when any worker in the workspace has pendingCount > 0 and includes owner avatar", () => {
     const snapshot = makeSnapshot({
+      bots: [
+        makeBot({
+          profile: "poteto",
+          avatarDataUrl: "data:image/png;base64,cG90ZXRv",
+        }),
+      ],
       workers: [
         makeWorker({ agentId: "ag-1", workspaceId: "ws-1", botProfile: "poteto", pendingCount: 1 }),
       ],
@@ -279,6 +290,7 @@ describe("resolveWorkspaceOwnerBadge", () => {
     expect(resolveWorkspaceOwnerBadge(snapshot, "ws-1")).toEqual({
       label: "poteto",
       tone: "warning",
+      ownerAvatarDataUrl: "data:image/png;base64,cG90ZXRv",
     });
   });
 
@@ -298,11 +310,22 @@ describe("resolveWorkspaceOwnerBadge", () => {
     expect(resolveWorkspaceOwnerBadge(snapshot, "ws-1")).toEqual({
       label: "poteto",
       tone: "muted",
+      ownerAvatarDataUrl: null,
     });
   });
 
   it("prefers explicit labeled or pending owner when multiple workers share a workspace", () => {
     const snapshot = makeSnapshot({
+      bots: [
+        makeBot({
+          profile: "poteto",
+          avatarDataUrl: "data:image/png;base64,cG90ZXRv",
+        }),
+        makeBot({
+          profile: "pr-bot",
+          avatarDataUrl: "data:image/png;base64,cHItYm90",
+        }),
+      ],
       workers: [
         makeWorker({
           agentId: "ag-fallback",
@@ -324,6 +347,7 @@ describe("resolveWorkspaceOwnerBadge", () => {
     expect(resolveWorkspaceOwnerBadge(snapshot, "ws-shared")).toEqual({
       label: "pr-bot",
       tone: "warning",
+      ownerAvatarDataUrl: "data:image/png;base64,cHItYm90",
     });
   });
 

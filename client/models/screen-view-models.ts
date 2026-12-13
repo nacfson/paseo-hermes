@@ -8,7 +8,13 @@ import type {
   PluginSettingsValues,
   RelaySnapshot,
 } from "../../shared/types.js";
-import type { GroupApprovalItem } from "./relay-view-models.js";
+import type {
+  GroupApprovalItem,
+  PaseoNeedsYouItem,
+  RelayScope,
+} from "./relay-view-models.js";
+
+const MAX_SESSION_TITLE_CHARS = 56;
 
 export interface ConnectionBadgeInfo {
   readonly label: string;
@@ -126,10 +132,13 @@ function sortBotSessions(bot: BotEntry): BotSessionSummary[] {
       session.isCanonicalBotChat ||
       (bot.canonicalSessionId !== null && session.sessionId === bot.canonicalSessionId);
     if (isCanonical) {
+      const preview = session.preview ?? bot.preview;
       canonical.push({
         ...session,
         isCanonicalBotChat: true,
         title: session.title.trim() || "Bot Chat",
+        updatedAt: session.updatedAt || bot.lastActiveAt || "",
+        ...(preview !== undefined ? { preview } : {}),
       });
     } else {
       past.push(session);
@@ -143,14 +152,131 @@ function sortBotSessions(bot: BotEntry): BotSessionSummary[] {
       sessionId: bot.canonicalSessionId,
       title: "Bot Chat",
       isCanonicalBotChat: true,
-      updatedAt: "",
+      updatedAt: bot.lastActiveAt ?? "",
       isRunning: bot.isRunning,
       unreadCount: bot.unreadCount,
+      ...(bot.preview !== undefined ? { preview: bot.preview } : {}),
     });
   }
 
   past.sort((left, right) => compareIsoDesc(left.updatedAt, right.updatedAt));
   return [...canonical, ...past];
+}
+
+/** Formats a session's display title: `"Bot Chat"` when canonical, trimmed title, truncated single-line preview, or `sessionId`. */
+export function formatSessionDisplayTitle(session: BotSessionSummary): string {
+  if (session.isCanonicalBotChat) {
+    return "Bot Chat";
+  }
+  const trimmedTitle = session.title.trim();
+  if (trimmedTitle.length > 0) {
+    return trimmedTitle;
+  }
+  const singleLinePreview = session.preview?.replace(/\s+/g, " ").trim() ?? "";
+  if (singleLinePreview.length > 0) {
+    if (singleLinePreview.length <= MAX_SESSION_TITLE_CHARS) {
+      return singleLinePreview;
+    }
+    return `${singleLinePreview.slice(0, MAX_SESSION_TITLE_CHARS - 1).trimEnd()}…`;
+  }
+  return session.sessionId;
+}
+
+/** Filters bot sessions case-insensitively against title, canonical label, or preview. */
+export function filterBotSessions(
+  sessions: readonly BotSessionSummary[],
+  query: string,
+): BotSessionSummary[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return [...sessions];
+  }
+  return sessions.filter((session) => {
+    const titleMatch = session.title.toLowerCase().includes(needle);
+    const canonicalMatch = session.isCanonicalBotChat && "bot chat".includes(needle);
+    const previewMatch = (session.preview ?? "").toLowerCase().includes(needle);
+    return titleMatch || canonicalMatch || previewMatch;
+  });
+}
+
+/** Filters group rooms case-insensitively against room name, preview, or member handle. */
+export function filterGroupRooms(
+  groups: readonly GroupRoomSummary[],
+  query: string,
+): GroupRoomSummary[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return [...groups];
+  }
+  const cleanRoomNeedle = needle.startsWith("#") ? needle.slice(1) : needle;
+  const cleanMemberNeedle = needle.startsWith("@") ? needle.slice(1) : needle;
+
+  return groups.filter((group) => {
+    const nameLower = group.name.toLowerCase();
+    const nameMatch =
+      nameLower.includes(needle) ||
+      (cleanRoomNeedle.length > 0 && nameLower.includes(cleanRoomNeedle));
+    const previewMatch = (group.preview ?? "").toLowerCase().includes(needle);
+    const memberMatch =
+      cleanMemberNeedle.length > 0 &&
+      group.members.some((member) => member.toLowerCase().includes(cleanMemberNeedle));
+    return nameMatch || previewMatch || memberMatch;
+  });
+}
+
+/** Selects Paseo permission, question, and plan items owned by the bot or any group room member. */
+export function selectInlineDecisionsForScope(
+  snapshot: RelaySnapshot | null,
+  scope: RelayScope,
+): PaseoNeedsYouItem[] {
+  if (!snapshot) {
+    return [];
+  }
+
+  let ownerMatcher: (botProfile: string) => boolean;
+  switch (scope.kind) {
+    case "bot":
+      ownerMatcher = (botProfile: string) => botProfile === scope.profile;
+      break;
+    case "group": {
+      const members =
+        scope.members && scope.members.length > 0
+          ? scope.members
+          : (snapshot.groups.find((group) => group.roomId === scope.roomId)?.members ?? []);
+      if (members.length === 0) {
+        return [];
+      }
+      const memberSet = new Set(members);
+      ownerMatcher = (botProfile: string) => memberSet.has(botProfile);
+      break;
+    }
+    default: {
+      const _exhaustive: never = scope;
+      return _exhaustive;
+    }
+  }
+
+  const items: PaseoNeedsYouItem[] = [];
+  for (const item of snapshot.needsYou) {
+    switch (item.kind) {
+      case "paseo_permission":
+      case "paseo_question":
+      case "paseo_plan":
+        if (ownerMatcher(item.botProfile)) {
+          items.push(item);
+        }
+        break;
+      case "hermes_prompt":
+      case "group_approval":
+      case "group_escalation":
+        break;
+      default: {
+        const _exhaustive: never = item;
+        void _exhaustive;
+      }
+    }
+  }
+  return items;
 }
 
 /** Resolves the active bot profile, pinned-first session list, and target session ID for BotChatScreen. */

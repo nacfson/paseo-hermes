@@ -601,4 +601,425 @@ describe("screen view models", () => {
     expect(flattenStyle(closedChatWrapper?.style).display).not.toBe("none");
     expect(flattenStyle(openChatWrapper?.style).display).toBe("none");
   });
+
+  it("backfills missing canonical Bot Chat entry with bot preview and lastActiveAt", async () => {
+    const { resolveBotScreenSelection } = await import("../../client/models/screen-view-models.js");
+
+    const snapshot = makeSnapshot({
+      bots: [
+        makeBot({
+          profile: "pr-bot",
+          canonicalSessionId: "sess-pr-canonical",
+          preview: "Latest canonical message",
+          lastActiveAt: "2026-12-13T10:15:00Z",
+          sessions: [],
+        }),
+      ],
+    });
+
+    const selection = resolveBotScreenSelection({
+      snapshot,
+      requestedProfile: "pr-bot",
+      requestedSessionId: undefined,
+      manualSelection: null,
+    });
+
+    expect(selection.sessions[0]).toMatchObject({
+      sessionId: "sess-pr-canonical",
+      title: "Bot Chat",
+      isCanonicalBotChat: true,
+      preview: "Latest canonical message",
+      updatedAt: "2026-12-13T10:15:00Z",
+    });
+  });
+
+  it("formats session display titles from canonical flag, title, truncated single-line preview, or sessionId", async () => {
+    const { formatSessionDisplayTitle } = await import("../../client/models/screen-view-models.js");
+
+    expect(
+      formatSessionDisplayTitle({
+        connectionId: "zotDebian",
+        profile: "poteto",
+        sessionId: "sess-1",
+        title: "Custom Canonical Title",
+        isCanonicalBotChat: true,
+        updatedAt: "2026-12-13T08:00:00Z",
+        isRunning: false,
+        unreadCount: 0,
+      }),
+    ).toBe("Bot Chat");
+
+    expect(
+      formatSessionDisplayTitle({
+        connectionId: "zotDebian",
+        profile: "poteto",
+        sessionId: "sess-2",
+        title: "  Investigate build failure  ",
+        isCanonicalBotChat: false,
+        updatedAt: "2026-12-13T08:00:00Z",
+        isRunning: false,
+        unreadCount: 0,
+        preview: "Ignored preview",
+      }),
+    ).toBe("Investigate build failure");
+
+    expect(
+      formatSessionDisplayTitle({
+        connectionId: "zotDebian",
+        profile: "poteto",
+        sessionId: "sess-oneshot-short",
+        title: "   ",
+        isCanonicalBotChat: false,
+        updatedAt: "2026-12-13T08:00:00Z",
+        isRunning: false,
+        unreadCount: 0,
+        preview: "  Check\n\nCI   logs  ",
+      }),
+    ).toBe("Check CI logs");
+
+    const longPreviewTitle = formatSessionDisplayTitle({
+      connectionId: "zotDebian",
+      profile: "poteto",
+      sessionId: "sess-oneshot-long",
+      title: "",
+      isCanonicalBotChat: false,
+      updatedAt: "2026-12-13T08:00:00Z",
+      isRunning: false,
+      unreadCount: 0,
+      preview:
+        "Please audit every single flaky integration test in the repository and summarize root causes",
+    });
+    expect(longPreviewTitle.endsWith("…")).toBe(true);
+    expect(longPreviewTitle.length).toBeLessThanOrEqual(60);
+    expect(longPreviewTitle).not.toContain("\n");
+
+    expect(
+      formatSessionDisplayTitle({
+        connectionId: "zotDebian",
+        profile: "poteto",
+        sessionId: "sess-fallback-id",
+        title: "",
+        isCanonicalBotChat: false,
+        updatedAt: "2026-12-13T08:00:00Z",
+        isRunning: false,
+        unreadCount: 0,
+        preview: "   ",
+      }),
+    ).toBe("sess-fallback-id");
+  });
+
+  it("filters bot sessions and group rooms case-insensitively", async () => {
+    const {
+      filterBotSessions,
+      filterGroupRooms,
+    } = await import("../../client/models/screen-view-models.js");
+
+    const sessions = [
+      {
+        connectionId: "zotDebian",
+        profile: "poteto",
+        sessionId: "sess-canonical",
+        title: "",
+        isCanonicalBotChat: true,
+        updatedAt: "2026-12-13T09:00:00Z",
+        isRunning: false,
+        unreadCount: 0,
+        preview: "Main DM",
+      },
+      {
+        connectionId: "zotDebian",
+        profile: "poteto",
+        sessionId: "sess-deploy",
+        title: "Release Checklist",
+        isCanonicalBotChat: false,
+        updatedAt: "2026-12-13T08:30:00Z",
+        isRunning: false,
+        unreadCount: 0,
+        preview: "Tag v1.4.0",
+      },
+      {
+        connectionId: "zotDebian",
+        profile: "poteto",
+        sessionId: "sess-oneshot",
+        title: "",
+        isCanonicalBotChat: false,
+        updatedAt: "2026-12-13T08:00:00Z",
+        isRunning: false,
+        unreadCount: 0,
+        preview: "Audit Vitest failures",
+      },
+    ];
+
+    expect(filterBotSessions(sessions, "   ").map((s) => s.sessionId)).toEqual([
+      "sess-canonical",
+      "sess-deploy",
+      "sess-oneshot",
+    ]);
+    expect(filterBotSessions(sessions, "CHECKLIST").map((s) => s.sessionId)).toEqual([
+      "sess-deploy",
+    ]);
+    expect(filterBotSessions(sessions, "vitest").map((s) => s.sessionId)).toEqual([
+      "sess-oneshot",
+    ]);
+    expect(filterBotSessions(sessions, "bot chat").map((s) => s.sessionId)).toEqual([
+      "sess-canonical",
+    ]);
+
+    const groups = [
+      makeGroup({
+        roomId: "rm-eng",
+        name: "eng-delivery",
+        members: ["poteto", "pr-bot"],
+        preview: "Shipped hotfix",
+      }),
+      makeGroup({
+        roomId: "rm-sec",
+        name: "security-triage",
+        members: ["sec-bot"],
+        preview: "Rotate deploy keys",
+      }),
+    ];
+
+    expect(filterGroupRooms(groups, "").map((g) => g.roomId)).toEqual(["rm-eng", "rm-sec"]);
+    expect(filterGroupRooms(groups, "#ENG").map((g) => g.roomId)).toEqual(["rm-eng"]);
+    expect(filterGroupRooms(groups, "rotate").map((g) => g.roomId)).toEqual(["rm-sec"]);
+    expect(filterGroupRooms(groups, "@PR-BOT").map((g) => g.roomId)).toEqual(["rm-eng"]);
+    expect(filterGroupRooms(groups, "@")).toEqual([]);
+  });
+
+  it("selects inline Paseo decisions for bot or group scope while excluding unrelated and non-Paseo items", async () => {
+    const { selectInlineDecisionsForScope } = await import("../../client/models/screen-view-models.js");
+
+    const snapshot = makeSnapshot({
+      groups: [makeGroup({ roomId: "rm-eng", members: ["poteto", "pr-bot"] })],
+      needsYou: [
+        {
+          id: "perm-poteto",
+          kind: "paseo_permission",
+          agentId: "ag-1",
+          workspaceId: "ws-1",
+          requestId: "req-1",
+          botProfile: "poteto",
+          title: "Run tests",
+          commandOrDetail: "npm test",
+          actions: [{ id: "allow", label: "Allow", behavior: "allow" }],
+          createdAt: "2026-12-13T08:01:00Z",
+        },
+        {
+          id: "ques-pr",
+          kind: "paseo_question",
+          agentId: "ag-2",
+          workspaceId: "ws-2",
+          requestId: "req-2",
+          botProfile: "pr-bot",
+          title: "Target branch",
+          questions: [
+            {
+              question: "Which branch?",
+              options: [{ label: "main" }],
+              multiSelect: false,
+            },
+          ],
+          createdAt: "2026-12-13T08:02:00Z",
+        },
+        {
+          id: "plan-poteto",
+          kind: "paseo_plan",
+          agentId: "ag-3",
+          workspaceId: "ws-3",
+          requestId: "req-3",
+          botProfile: "poteto",
+          title: "Refactor plan",
+          planMarkdown: "- step 1",
+          actions: [{ id: "approve", label: "Approve", behavior: "allow" }],
+          createdAt: "2026-12-13T08:03:00Z",
+        },
+        {
+          id: "perm-other",
+          kind: "paseo_permission",
+          agentId: "ag-4",
+          workspaceId: "ws-4",
+          requestId: "req-4",
+          botProfile: "ops-bot",
+          title: "Unrelated",
+          commandOrDetail: "ls",
+          actions: [{ id: "allow", label: "Allow", behavior: "allow" }],
+          createdAt: "2026-12-13T08:04:00Z",
+        },
+        {
+          id: "hermes-1",
+          kind: "hermes_prompt",
+          connectionId: "zotDebian",
+          profile: "poteto",
+          sessionId: "sess-1",
+          promptId: "p-1",
+          promptKind: "approval",
+          summary: "git push",
+          createdAt: "2026-12-13T08:05:00Z",
+        },
+        {
+          id: "ga-1",
+          kind: "group_approval",
+          connectionId: "zotDebian",
+          roomId: "rm-eng",
+          roomName: "eng-delivery",
+          approvalId: "ap-1",
+          memberProfile: "poteto",
+          taskId: "t-1",
+          executionGeneration: 1,
+          commandOrDetail: "git status",
+          createdAt: "2026-12-13T08:06:00Z",
+        },
+        {
+          id: "esc-1",
+          kind: "group_escalation",
+          connectionId: "zotDebian",
+          roomId: "rm-eng",
+          roomName: "eng-delivery",
+          seq: 1,
+          sender: "poteto",
+          summary: "@user check",
+          createdAt: "2026-12-13T08:07:00Z",
+        },
+      ],
+    });
+
+    expect(selectInlineDecisionsForScope(null, { kind: "bot", profile: "poteto" })).toEqual([]);
+    expect(
+      selectInlineDecisionsForScope(snapshot, { kind: "bot", profile: "poteto" }).map(
+        (item) => item.id,
+      ),
+    ).toEqual(["perm-poteto", "plan-poteto"]);
+    expect(
+      selectInlineDecisionsForScope(snapshot, {
+        kind: "group",
+        roomId: "rm-eng",
+        members: ["poteto", "pr-bot"],
+      }).map((item) => item.id),
+    ).toEqual(["perm-poteto", "ques-pr", "plan-poteto"]);
+    expect(
+      selectInlineDecisionsForScope(snapshot, {
+        kind: "group",
+        roomId: "rm-eng",
+      }).map((item) => item.id),
+    ).toEqual(["perm-poteto", "ques-pr", "plan-poteto"]);
+  });
+});
+
+describe("ui prefs store and messenger pane visibility", () => {
+  it("provides defaults, notifies subscribers on state changes, and resolves compact vs wide visibility", async () => {
+    const {
+      createUiPrefsStore,
+      resolveMessengerPaneVisibility,
+      uiPrefsStore,
+      useUiPrefs,
+    } = await import("../../client/models/ui-prefs-store.js");
+
+    expect(typeof useUiPrefs).toBe("function");
+    expect(uiPrefsStore.getState()).toEqual({
+      paseoSidebarExpanded: true,
+      sessionsRailVisibleWide: true,
+      workersDrawerOpenWide: false,
+    });
+
+    const store = createUiPrefsStore();
+    expect(store.getState()).toEqual({
+      paseoSidebarExpanded: true,
+      sessionsRailVisibleWide: true,
+      workersDrawerOpenWide: false,
+    });
+
+    const listener = vi.fn();
+    const unsubscribe = store.subscribe(listener);
+
+    store.setPaseoSidebarExpanded(true);
+    expect(listener).not.toHaveBeenCalled();
+
+    store.togglePaseoSidebar();
+    expect(store.getState().paseoSidebarExpanded).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    store.toggleSessionsRailWide();
+    expect(store.getState().sessionsRailVisibleWide).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    store.setSessionsRailWide(true);
+    expect(store.getState().sessionsRailVisibleWide).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(3);
+
+    store.toggleWorkersDrawerWide();
+    expect(store.getState().workersDrawerOpenWide).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(4);
+
+    store.setWorkersDrawerWide(false);
+    expect(store.getState().workersDrawerOpenWide).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(5);
+
+    unsubscribe();
+    unsubscribe();
+    store.togglePaseoSidebar();
+    expect(listener).toHaveBeenCalledTimes(5);
+
+    expect(
+      resolveMessengerPaneVisibility({
+        compact: true,
+        sessionsRailVisibleWide: true,
+        workersDrawerOpenWide: true,
+        compactPane: "chat",
+      }),
+    ).toEqual({
+      showSessions: false,
+      showChat: true,
+      showWorkers: false,
+    });
+    expect(
+      resolveMessengerPaneVisibility({
+        compact: true,
+        sessionsRailVisibleWide: false,
+        workersDrawerOpenWide: false,
+        compactPane: "sessions",
+      }),
+    ).toEqual({
+      showSessions: true,
+      showChat: false,
+      showWorkers: false,
+    });
+    expect(
+      resolveMessengerPaneVisibility({
+        compact: true,
+        sessionsRailVisibleWide: false,
+        workersDrawerOpenWide: false,
+        compactPane: "workers",
+      }),
+    ).toEqual({
+      showSessions: false,
+      showChat: false,
+      showWorkers: true,
+    });
+
+    expect(
+      resolveMessengerPaneVisibility({
+        compact: false,
+        sessionsRailVisibleWide: true,
+        workersDrawerOpenWide: false,
+        compactPane: "workers",
+      }),
+    ).toEqual({
+      showSessions: true,
+      showChat: true,
+      showWorkers: false,
+    });
+    expect(
+      resolveMessengerPaneVisibility({
+        compact: false,
+        sessionsRailVisibleWide: false,
+        workersDrawerOpenWide: true,
+        compactPane: "sessions",
+      }),
+    ).toEqual({
+      showSessions: false,
+      showChat: true,
+      showWorkers: true,
+    });
+  });
 });
