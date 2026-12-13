@@ -1,0 +1,272 @@
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import {
+  DEFAULT_SETTINGS,
+  RELAY_SETTINGS,
+  RPC_ANSWER_PASEO_QUESTION,
+  RPC_DISMISS_ESCALATION,
+  RPC_GET_SNAPSHOT,
+  RPC_GROUP_CONTROL,
+  RPC_RECONNECT_HERMES,
+  RPC_RESOLVE_GROUP_APPROVAL,
+  RPC_RESOLVE_HERMES_PROMPT,
+  RPC_RESOLVE_PASEO_PERMISSION,
+  RPC_SEND_BOT_MESSAGE,
+  RPC_SEND_GROUP_MESSAGE,
+  SUB_BOT_SESSION,
+  SUB_GROUP_ROOM,
+  SUB_RELAY_STATE,
+} from "../../shared/contracts.js";
+
+const PASEO_RPC_NAME_PATTERN = /^[a-z][a-z0-9._-]*$/;
+
+describe("shared contracts", () => {
+  it("validates default settings with zotDebian SSH and poteto fallback", () => {
+    const parsed = RELAY_SETTINGS.schema.parse(DEFAULT_SETTINGS);
+    expect(parsed.transportMode).toBe("ssh");
+    expect(parsed.sshHost).toBe("zotDebian");
+    expect(parsed.defaultOwnerBot).toBe("poteto");
+    expect(parsed.botLabelKey).toBe("hermes-bot");
+    expect(parsed.syncAllowOnce).toBe(true);
+    expect(RELAY_SETTINGS.schema.parse({})).toEqual(DEFAULT_SETTINGS);
+    expect(() => z.json().parse(parsed)).not.toThrow();
+  });
+
+  it("validates all 6 NeedsYouItem variants in relay snapshot", () => {
+    const snapshot = RPC_GET_SNAPSHOT.output.parse({
+      connection: { kind: "connected", connectedAt: "2026-12-13T08:00:00Z" },
+      bots: [],
+      groups: [],
+      workers: [],
+      needsYou: [
+        {
+          id: "p1",
+          kind: "paseo_permission",
+          agentId: "a1",
+          workspaceId: "w1",
+          requestId: "r1",
+          botProfile: "poteto",
+          title: "Shell",
+          commandOrDetail: "pytest",
+          actions: [{ id: "allow", label: "Allow", behavior: "allow" }],
+          createdAt: "2026-12-13T08:00:00Z",
+        },
+        {
+          id: "q1",
+          kind: "paseo_question",
+          agentId: "a1",
+          workspaceId: "w1",
+          requestId: "r2",
+          botProfile: "poteto",
+          title: "Lock scope",
+          questions: [{ question: "Which?", options: [{ label: "A" }], multiSelect: false }],
+          createdAt: "2026-12-13T08:00:01Z",
+        },
+        {
+          id: "pl1",
+          kind: "paseo_plan",
+          agentId: "a1",
+          workspaceId: "w1",
+          requestId: "r3",
+          botProfile: "poteto",
+          title: "Plan",
+          planMarkdown: "# Plan",
+          actions: [{ id: "impl", label: "Implement", behavior: "allow", intent: "implement" }],
+          createdAt: "2026-12-13T08:00:02Z",
+        },
+        {
+          id: "h1",
+          kind: "hermes_prompt",
+          connectionId: "zotDebian",
+          profile: "poteto",
+          sessionId: "s1",
+          promptId: "pr1",
+          promptKind: "approval",
+          summary: "Run git push",
+          createdAt: "2026-12-13T08:00:03Z",
+        },
+        {
+          id: "ga1",
+          kind: "group_approval",
+          connectionId: "zotDebian",
+          roomId: "rm1",
+          roomName: "eng-delivery",
+          approvalId: "ap1",
+          memberProfile: "poteto",
+          taskId: "t1",
+          executionGeneration: 1,
+          commandOrDetail: "pytest",
+          createdAt: "2026-12-13T08:00:04Z",
+        },
+        {
+          id: "ge1",
+          kind: "group_escalation",
+          connectionId: "zotDebian",
+          roomId: "rm1",
+          roomName: "eng-delivery",
+          seq: 12,
+          sender: "pr-bot",
+          summary: "@user ready to merge",
+          createdAt: "2026-12-13T08:00:05Z",
+        },
+      ],
+    });
+    expect(snapshot.needsYou).toHaveLength(6);
+    expect(SUB_RELAY_STATE.name).toBe("relay.state");
+    expect(RPC_ANSWER_PASEO_QUESTION.name).toBe("relay.answer_paseo_question");
+  });
+
+  it("enforces Paseo RPC naming rules and uniqueness across all contracts", () => {
+    const contracts = [
+      RPC_GET_SNAPSHOT,
+      RPC_SEND_BOT_MESSAGE,
+      RPC_SEND_GROUP_MESSAGE,
+      RPC_GROUP_CONTROL,
+      RPC_RESOLVE_PASEO_PERMISSION,
+      RPC_ANSWER_PASEO_QUESTION,
+      RPC_RESOLVE_HERMES_PROMPT,
+      RPC_RESOLVE_GROUP_APPROVAL,
+      RPC_DISMISS_ESCALATION,
+      RPC_RECONNECT_HERMES,
+      SUB_RELAY_STATE,
+      SUB_BOT_SESSION,
+      SUB_GROUP_ROOM,
+    ];
+    const names = contracts.map((contract) => contract.name);
+    for (const name of names) {
+      expect(name).toMatch(PASEO_RPC_NAME_PATTERN);
+    }
+    expect(new Set(names).size).toBe(contracts.length);
+  });
+
+  it("validates discriminated RPC inputs and rejects malformed payloads", () => {
+    expect(
+      RPC_GROUP_CONTROL.input.parse({ action: "stop", roomId: "rm1" }),
+    ).toEqual({ action: "stop", roomId: "rm1" });
+    expect(
+      RPC_GROUP_CONTROL.input.parse({
+        action: "continue",
+        roomId: "rm1",
+        discussionEventId: "ev1",
+      }),
+    ).toEqual({ action: "continue", roomId: "rm1", discussionEventId: "ev1" });
+
+    expect(
+      RPC_RESOLVE_HERMES_PROMPT.input.parse({
+        promptKind: "approval",
+        profile: "poteto",
+        sessionId: "s1",
+        promptId: "pr1",
+        choice: "once",
+      }),
+    ).toMatchObject({ promptKind: "approval", choice: "once" });
+    expect(() =>
+      RPC_RESOLVE_HERMES_PROMPT.input.parse({
+        promptKind: "clarify",
+        profile: "poteto",
+        sessionId: "s1",
+        promptId: "pr1",
+        choice: "once",
+      }),
+    ).toThrow();
+
+    expect(() =>
+      RPC_ANSWER_PASEO_QUESTION.input.parse({
+        agentId: "a1",
+        requestId: "r1",
+        answers: [],
+      }),
+    ).toThrow();
+    expect(
+      RPC_ANSWER_PASEO_QUESTION.input.parse({
+        agentId: "a1",
+        requestId: "r1",
+        answers: [{ selectedOptions: ["A"], customText: "use option A" }],
+      }).answers,
+    ).toHaveLength(1);
+
+    expect(
+      RPC_RESOLVE_GROUP_APPROVAL.input.parse({
+        roomId: "rm1",
+        memberId: "poteto",
+        taskId: "t1",
+        executionGeneration: 1,
+        requestId: "ap1",
+        choice: "once",
+      }),
+    ).toMatchObject({ choice: "once", executionGeneration: 1 });
+
+    expect(
+      RPC_RESOLVE_PASEO_PERMISSION.input.parse({
+        agentId: "a1",
+        requestId: "r1",
+        behavior: "allow",
+        selectedActionId: "allow_once",
+      }),
+    ).toMatchObject({ behavior: "allow", selectedActionId: "allow_once" });
+
+    expect(
+      RPC_DISMISS_ESCALATION.input.parse({ roomId: "rm1", seq: 12 }),
+    ).toEqual({ roomId: "rm1", seq: 12 });
+    expect(RPC_RECONNECT_HERMES.input.parse({})).toEqual({});
+    expect(
+      RPC_SEND_BOT_MESSAGE.input.parse({ profile: "poteto", sessionId: "s1", text: "hi" }),
+    ).toMatchObject({ profile: "poteto", sessionId: "s1", text: "hi" });
+    expect(
+      RPC_SEND_GROUP_MESSAGE.input.parse({ roomId: "rm1", text: "@poteto check" }),
+    ).toMatchObject({ roomId: "rm1", text: "@poteto check" });
+  });
+
+  it("validates session and group stream events", () => {
+    const sessionEvent = SUB_BOT_SESSION.event.parse({
+      kind: "snapshot",
+      profile: "poteto",
+      sessionId: "s1",
+      revision: 3,
+      isRunning: true,
+      messages: [
+        {
+          id: "m1",
+          kind: "handoff",
+          fromBot: "pr-bot",
+          text: "Check failing CI",
+          createdAt: "2026-12-13T08:00:00Z",
+        },
+      ],
+      pendingPrompts: [],
+    });
+    expect(sessionEvent.kind).toBe("snapshot");
+
+    const groupEvent = SUB_GROUP_ROOM.event.parse({
+      kind: "entries_append",
+      roomId: "rm1",
+      room: {
+        connectionId: "zotDebian",
+        roomId: "rm1",
+        name: "eng-delivery",
+        members: ["poteto", "pr-bot"],
+        isRunning: true,
+        unreadCount: 0,
+        waitingCount: 1,
+        updatedAt: "2026-12-13T08:00:05Z",
+      },
+      entries: [
+        {
+          id: "e1",
+          roomId: "rm1",
+          seq: 12,
+          kind: "message",
+          sender: "pr-bot",
+          senderRole: "bot",
+          text: "@user ready to merge",
+          mentions: ["user"],
+          isUserEscalation: true,
+          createdAt: "2026-12-13T08:00:05Z",
+        },
+      ],
+      approvals: [],
+      escalation: null,
+    });
+    expect(groupEvent.kind).toBe("entries_append");
+  });
+});

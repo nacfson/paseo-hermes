@@ -1,0 +1,9 @@
+{
+  "id": "paseo-hermes",
+  "name": "Hermes Bot Relay",
+  "description": "Relay live Hermes bots, bot chat sessions, group chats, and linked Paseo coding workers inside Paseo.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.20.3"
+  }
+}
